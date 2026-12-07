@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtGui import QImage
 
-from app.ui.widgets import BarChart
+from app.ui.widgets import BarChart, DepartmentChart
 
 LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
@@ -140,8 +140,14 @@ def test_the_chart_card_switches_views(context, qt_app, admin, frozen):
 
     page._chart_view.setCurrentIndex(2)
     assert page._chart_title.text() == "Hours by department (this week)"
-    assert page._chart._labels[-1].startswith("IT")
+    assert page._chart.isHidden()
+    assert not page._dept_chart.isHidden()
+    assert page._dept_chart.rows()[-1][0].startswith("IT")
     assert "department(s)" in page._chart_legend.text()
+
+    page._chart_view.setCurrentIndex(0)
+    assert page._dept_chart.isHidden()
+    assert not page._chart.isHidden()
     page.deleteLater()
 
 
@@ -159,9 +165,10 @@ def test_many_departments_share_one_bar(context, qt_app, admin, frozen):
 
     page = DashboardPage(context)
     page._chart_view.setCurrentIndex(2)
-    # Five named bars plus one shared "Other": a plot cannot read ten thin ones.
-    assert len(page._chart._values) == 6
-    assert page._chart._labels[-1] == "Other"
+    # Five named rows plus one shared "Other": the chart cannot read ten rows.
+    rows = page._dept_chart.rows()
+    assert len(rows) == 6
+    assert rows[-1][0] == "Other"
     page.deleteLater()
 
 
@@ -176,7 +183,25 @@ def test_the_department_chart_merges_staff_without_one(context, qt_app, admin, f
 
     page = DashboardPage(context)
     page._chart_view.setCurrentIndex(2)
-    labels = page._chart._labels
-    assert "IT" in labels and labels[-1].startswith("No depa")
-    assert len(labels) == 2
+    names = [name for name, _value, _text in page._dept_chart.rows()]
+    assert "IT" in names and names[-1].startswith("No depa")
+    assert len(names) == 2
+    page.deleteLater()
+
+
+def test_department_chart_keeps_long_names_whole(context, qt_app, admin, frozen):
+    from app.ui.dashboard import DashboardPage
+
+    department = "Human Resources and People Operations"
+    employee = context.employees.create(
+        "EMP-001", "Alexandra Montgomery", department=department, admin_username="admin"
+    )
+    context.attendance.time_in(employee, frozen.at(9, 0))
+    context.attendance.time_out(employee, frozen.at(10, 0))
+
+    page = DashboardPage(context)
+    page._chart_view.setCurrentIndex(2)
+    rows = page._dept_chart.rows()
+    assert rows[0][0] == department
+    assert rows[0][2] == "1h 00m"
     page.deleteLater()

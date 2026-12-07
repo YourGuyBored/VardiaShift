@@ -537,6 +537,107 @@ class BarChart(QWidget):
         return QSize(360, self.PREFERRED_HEIGHT)
 
 
+class DepartmentChart(QWidget):
+    """Horizontal hours bars that leave room for a full department name.
+
+    The vertical :class:`BarChart` gives every label the width of its bar.
+    That is fine for ``Mon`` and useless for ``Human Resources``: the name is
+    squeezed into roughly forty pixels and sliced on both sides. Department
+    names are long and few, so this view keeps a label column of its own and
+    scales the bar across the rest of the card.
+    """
+
+    #: The height the chart takes whenever there is room.
+    PREFERRED_HEIGHT = 140
+    #: Matches :class:`BarChart` so switching views does not resize the card.
+    MINIMUM_HEIGHT = 116
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rows: list[tuple[str, float, str]] = []
+        self.setMinimumHeight(self.MINIMUM_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_data(self, rows: list[tuple[str, float, str]]) -> None:
+        """Set ``(name, hours, display value)`` rows, already ranked."""
+        self._rows = list(rows)
+        self.update()
+
+    def rows(self) -> list[tuple[str, float, str]]:
+        return list(self._rows)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont()
+        font.setPointSize(8)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+
+        width = self.width()
+        height = self.height()
+        if not self._rows:
+            painter.setPen(QColor(theme.TEXT_MUTED))
+            painter.drawText(
+                QRect(0, 0, width, height),
+                Qt.AlignmentFlag.AlignCenter,
+                "No hours recorded this week yet",
+            )
+            return
+
+        # Give the names every pixel they need, up to a sensible share of the
+        # card. A genuinely enormous name is ellipsized, never clipped.
+        longest = max(metrics.horizontalAdvance(name) for name, _value, _text in self._rows)
+        label_width = min(max(80, longest + 10), int(width * 0.62))
+        value_width = max(
+            48,
+            max(metrics.horizontalAdvance(text) for _name, _value, text in self._rows) + 8,
+        )
+        bar_left = label_width + 10
+        bar_right = max(bar_left + 16, width - value_width - 8)
+        bar_width = max(1, bar_right - bar_left)
+        max_value = max((value for _name, value, _text in self._rows), default=0.0) or 1.0
+
+        # A compact list looks better than six rows stretched over a tall
+        # card; centre the block when there is more height than it needs.
+        row_height = min(24.0, (height - 10) / len(self._rows))
+        block_top = (height - row_height * len(self._rows)) / 2
+
+        for index, (name, value, text) in enumerate(self._rows):
+            row_top = int(block_top + index * row_height)
+            row_bottom = int(block_top + (index + 1) * row_height)
+            centre = (row_top + row_bottom) // 2
+            painter.setPen(QColor(theme.TEXT))
+            painter.drawText(
+                QRect(0, row_top, label_width, row_bottom - row_top),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                metrics.elidedText(name, Qt.TextElideMode.ElideRight, label_width),
+            )
+
+            bar_height = max(6, min(10, int(row_height * 0.45)))
+            track = QRect(bar_left, centre - bar_height // 2, bar_width, bar_height)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.SURFACE_SUNK))
+            painter.drawRoundedRect(track, bar_height / 2, bar_height / 2)
+            if value > 0:
+                filled = int(bar_width * value / max_value)
+                filled = max(bar_height, filled)
+                paint = QRect(bar_left, centre - bar_height // 2, filled, bar_height)
+                painter.setBrush(QColor(theme.PRIMARY))
+                painter.drawRoundedRect(paint, bar_height / 2, bar_height / 2)
+
+            painter.setPen(QColor(theme.TEXT_MUTED))
+            painter.drawText(
+                QRect(bar_right + 8, row_top, width - bar_right - 8, row_bottom - row_top),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                text,
+            )
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt naming
+        return QSize(360, self.PREFERRED_HEIGHT)
+
+
 class ClickableLabel(QLabel):
     clicked = Signal()
 
@@ -552,6 +653,7 @@ __all__ = [
     "Card",
     "ClickableLabel",
     "DangerButton",
+    "DepartmentChart",
     "EmptyState",
     "GhostButton",
     "PrimaryButton",
