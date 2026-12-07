@@ -294,3 +294,36 @@ def test_context_exposes_update_service(context):
     from app.constants import APP_VERSION
 
     assert context.updates.current_version == APP_VERSION
+
+
+# -- installer launch -------------------------------------------------------
+def test_install_is_rejected_outside_a_packaged_windows_build(tmp_path, monkeypatch):
+    import app.services.update_service as update_module
+
+    monkeypatch.setattr(update_module, "is_frozen", lambda: False)
+    service = UpdateService(AppPaths(tmp_path).ensure())
+    with pytest.raises(UpdateError, match="packaged Windows"):
+        service.install(tmp_path / WINDOWS_INSTALLER)
+
+
+def test_install_launches_with_close_and_restart_flags(tmp_path, monkeypatch):
+    import app.services.update_service as update_module
+
+    monkeypatch.setattr(update_module, "is_frozen", lambda: True)
+    monkeypatch.setattr(update_module.sys, "platform", "win32")
+    calls = []
+    monkeypatch.setattr(
+        update_module.subprocess, "Popen",
+        lambda args, **kwargs: calls.append((args, kwargs)),
+    )
+    installer = tmp_path / WINDOWS_INSTALLER
+    installer.write_bytes(b"stub")
+    service = UpdateService(AppPaths(tmp_path).ensure())
+
+    service.install(installer)
+
+    assert calls[0][0] == [
+        str(installer),
+        "/CLOSEAPPLICATIONS",
+        "/RESTARTAPPLICATIONS",
+    ]

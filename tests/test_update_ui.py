@@ -213,3 +213,60 @@ def test_application_runs_the_startup_check_once(context, monkeypatch):
     app._start_startup_update_check()
     app._start_startup_update_check()
     assert calls == [True]
+
+
+def test_application_install_creates_backup_and_shuts_down(
+    context, qt_app, session, monkeypatch, tmp_path
+):
+    from app.main import Application
+
+    app = Application(context)
+    path = tmp_path / "setup.exe"
+    calls = []
+    monkeypatch.setattr(
+        context.backups, "create_backup",
+        lambda admin_username="system", label="": calls.append(("backup", label)) or path,
+    )
+    monkeypatch.setattr(
+        context.updates, "install",
+        lambda installer: calls.append(("install", str(installer))),
+    )
+    monkeypatch.setattr(app, "shutdown", lambda: calls.append(("shutdown", None)))
+
+    app._install_update(str(path))
+
+    assert calls == [
+        ("backup", "pre-update"),
+        ("install", str(path)),
+        ("shutdown", None),
+    ]
+
+
+def test_failed_backup_requires_an_explicit_choice(
+    context, qt_app, session, monkeypatch, tmp_path
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.main import Application
+    from app.services.backup_service import BackupError
+
+    app = Application(context)
+    calls = []
+    monkeypatch.setattr(
+        context.backups, "create_backup",
+        lambda **kwargs: (_ for _ in ()).throw(BackupError("disk full")),
+    )
+    monkeypatch.setattr(
+        context.updates, "install",
+        lambda installer: calls.append("install"),
+    )
+    monkeypatch.setattr(app, "shutdown", lambda: calls.append("shutdown"))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.No),
+    )
+
+    app._install_update(str(tmp_path / "setup.exe"))
+
+    assert calls == []

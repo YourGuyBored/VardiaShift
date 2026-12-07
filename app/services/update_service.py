@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +89,23 @@ class UpdateService:
 
     def supports_install(self) -> bool:
         return sys.platform.startswith("win") and is_frozen()
+
+    def install(self, installer: Path) -> None:
+        if not self.supports_install():
+            raise UpdateError("Install is available in the packaged Windows app.")
+        if not installer.is_file():
+            raise UpdateError("The downloaded installer is missing.")
+        try:
+            subprocess.Popen(
+                [
+                    str(installer),
+                    "/CLOSEAPPLICATIONS",
+                    "/RESTARTAPPLICATIONS",
+                ],
+                close_fds=True,
+            )
+        except OSError as exc:
+            raise UpdateError("The installer could not be opened.") from exc
 
     def _open(self, url: str, *, accept: str, timeout: int = METADATA_TIMEOUT):
         request = Request(

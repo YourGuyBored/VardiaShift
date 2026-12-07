@@ -427,6 +427,7 @@ class Application:
             self.window.sidebar.open_kiosk.connect(self.open_kiosk)
             self._pages = build_pages(self.window, self.context)
             self.window.signed_out.connect(self._on_signed_out)
+            self.window.update_install_requested.connect(self._install_update)
             # Remembered size/position, re-clamped to this screen. Only
             # restore a maximized window when it was already up last time,
             # so a fresh install never opens maximized by surprise.
@@ -454,6 +455,36 @@ class Application:
         self._startup_update_check_started = True
         if self.window is not None:
             self.window.start_startup_update_check()
+
+    def _install_update(self, path: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        from app.services.backup_service import BackupError
+        from app.services.update_service import UpdateError
+
+        try:
+            self.context.backups.create_backup(
+                admin_username=self.context.current_username,
+                label="pre-update",
+            )
+        except BackupError as exc:
+            answer = QMessageBox.question(
+                self.window,
+                "Backup failed",
+                f"{exc}\n\nContinue with the update anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            self.context.updates.install(Path(path))
+        except UpdateError as exc:
+            QMessageBox.warning(self.window, "Install update", str(exc))
+            return
+
+        self.shutdown()
 
     def _show_welcome(self) -> None:
         from PySide6.QtWidgets import QMessageBox
