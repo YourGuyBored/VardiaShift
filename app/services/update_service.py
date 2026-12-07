@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -23,6 +24,9 @@ WINDOWS_INSTALLER = "VardiaShift-Setup-Windows-x64.exe"
 WINDOWS_CHECKSUM = f"{WINDOWS_INSTALLER}.sha256"
 USER_AGENT = f"VardiaShift/{APP_VERSION}"
 METADATA_TIMEOUT = 15
+DOWNLOAD_TIMEOUT = 60
+CHUNK_SIZE = 64 * 1024
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
 
@@ -152,3 +156,84 @@ class UpdateService:
             installer=self._asset(assets, WINDOWS_INSTALLER),
             checksum=self._asset(assets, WINDOWS_CHECKSUM),
         )
+
+    def _read_checksum(self, checksum: ReleaseAsset) -> str:
+        try:
+            with self._open(
+                checksum.url,
+                accept="application/octet-stream",
+                timeout=DOWNLOAD_TIMEOUT,
+            ) as response:
+                text = response.read(4096).decode("utf-8", "replace")
+        except (URLError, TimeoutError, OSError) as exc:
+            raise UpdateError(
+                "Could not download the update checksum. Try again."
+            ) from exc
+        match = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+        if not match:
+            raise UpdateError("The update checksum could not be read.")
+        return match.group(1).lower()
+
+    def download_installer(
+        self,
+        update: UpdateInfo,
+        progress: Callable[[int, int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> Path:
+        if update.installer is None:
+            raise UpdateError("This release has no Windows installer.")
+        if update.checksum is None:
+            raise UpdateError("This release cannot be verified automatically.")
+
+        expected = self._read_checksum(update.checksum)
+        destination = self.paths.updates_dir / WINDOWS_INSTALLER
+        partial = destination.with_suffix(destination.suffix + ".part")
+        destination.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+
+        total = max(0, update.installer.size)
+        done = 0
+        digest = hashlib.sha256()
+
+        try:
+            with self._open(
+                update.installer.url,
+                accept="application/octet-stream",
+                timeout=DOWNLOAD_TIMEOUT,
+            ) as response:
+                if not response.geturl().startswith("https://"):
+                    raise UpdateError("The download URL is not HTTPS.")
+                header = response.headers.get("Content-Length")
+                if total <= 0 and header:
+                    try:
+                        total = int(header)
+                    except ValueError:
+                        total = 0
+                with partial.open("wb") as handle:
+                    while True:
+                        if cancelled is not None and cancelled():
+                            raise UpdateCancelled("Download canceled.")
+                        chunk = response.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        done += len(chunk)
+                        if done > MAX_DOWNLOAD_BYTES:
+                            raise UpdateError("The download is too large.")
+                        if total > 0 and done > total:
+                            raise UpdateError("The download size did not match.")
+                        digest.update(chunk)
+                        handle.write(chunk)
+                        if progress is not None:
+                            progress(done, total)
+            if total > 0 and done != total:
+                raise UpdateError("The download size did not match.")
+            if digest.hexdigest() != expected:
+                raise UpdateError(
+                    "The download did not match its checksum. Nothing was installed."
+                )
+            partial.replace(destination)
+            return destination
+        except Exception:
+            partial.unlink(missing_ok=True)
+            destination.unlink(missing_ok=True)
+            raise

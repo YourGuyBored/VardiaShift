@@ -197,3 +197,87 @@ def test_network_failure_has_a_friendly_message(tmp_path):
     )
     with pytest.raises(UpdateError, match="Could not reach GitHub"):
         service.latest_update()
+
+
+# -- verified download ------------------------------------------------------
+def _download_service(tmp_path, installer_bytes, checksum_text=None, size=None):
+    if checksum_text is None:
+        checksum_text = hashlib.sha256(installer_bytes).hexdigest()
+    payload = _release_payload()
+    payload["assets"][0]["size"] = len(installer_bytes) if size is None else size
+    payload["assets"][1]["browser_download_url"] = "https://github.com/example/checksum"
+    metadata = FakeResponse(json.dumps(payload).encode("utf-8"), LATEST_RELEASE_URL)
+    checksum = FakeResponse(checksum_text.encode("utf-8"), "https://github.com/example/checksum")
+    binary = FakeResponse(
+        installer_bytes, "https://github.com/example/setup.exe", chunk_size=3
+    )
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(),
+        current_version="1.7.0",
+        opener=_opener(metadata, checksum, binary),
+    )
+    return service, service.latest_update()
+
+
+def test_download_verifies_checksum_and_renames_partial(tmp_path):
+    body = b"fake installer bytes"
+    service, update = _download_service(tmp_path, body)
+    seen = []
+
+    path = service.download_installer(
+        update, progress=lambda done, total: seen.append((done, total))
+    )
+
+    assert path == tmp_path / "updates" / WINDOWS_INSTALLER
+    assert path.read_bytes() == body
+    assert not path.with_suffix(path.suffix + ".part").exists()
+    assert seen[-1] == (len(body), len(body))
+
+
+def test_bad_checksum_removes_the_partial_file(tmp_path):
+    body = b"fake installer bytes"
+    service, update = _download_service(
+        tmp_path, body, checksum_text="0" * 64
+    )
+
+    with pytest.raises(UpdateError, match="did not match"):
+        service.download_installer(update)
+
+    destination = tmp_path / "updates" / WINDOWS_INSTALLER
+    assert not destination.exists()
+    assert not destination.with_suffix(destination.suffix + ".part").exists()
+
+
+def test_cancel_removes_the_partial_file(tmp_path):
+    service, update = _download_service(tmp_path, b"fake installer bytes")
+
+    with pytest.raises(UpdateCancelled, match="canceled"):
+        service.download_installer(update, cancelled=lambda: True)
+
+    destination = tmp_path / "updates" / WINDOWS_INSTALLER
+    assert not destination.exists()
+    assert not destination.with_suffix(destination.suffix + ".part").exists()
+
+
+def test_missing_checksum_blocks_download(tmp_path):
+    payload = _release_payload(assets=[_release_payload()["assets"][0]])
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(), current_version="1.7.0",
+        opener=_metadata_opener(payload),
+    )
+    update = service.latest_update()
+
+    with pytest.raises(UpdateError, match="verified automatically"):
+        service.download_installer(update)
+
+
+def test_reported_size_mismatch_is_rejected(tmp_path):
+    service, update = _download_service(
+        tmp_path, b"short", size=999
+    )
+
+    with pytest.raises(UpdateError, match="size"):
+        service.download_installer(update)
+
+    destination = tmp_path / "updates" / WINDOWS_INSTALLER
+    assert not destination.exists()
