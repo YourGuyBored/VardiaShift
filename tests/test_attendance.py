@@ -85,12 +85,26 @@ def test_time_in_duplicate_is_rejected(context, admin, employee, frozen):
     assert "9:02 AM" in excinfo.value.message
 
 
-def test_time_in_after_time_out_same_day_is_rejected(context, admin, employee, frozen):
+def test_time_in_after_time_out_starts_a_second_session(
+    context, admin, employee, frozen
+):
     context.attendance.time_in(employee, frozen.at(9, 2))
     context.attendance.time_out(employee, frozen.at(17, 14))
-    with pytest.raises(ClockError) as excinfo:
-        context.attendance.time_in(employee, frozen.at(17, 20))
-    assert excinfo.value.code == ERR_ALREADY_TIMED_OUT
+    result = context.attendance.time_in(employee, frozen.at(17, 20))
+    assert result.kind == "time_in"
+
+    sessions = context.repositories.attendance.sessions_for_date(
+        employee.employee_id, frozen.reference.date().isoformat()
+    )
+    assert len(sessions) == 2
+    assert sessions[0].duration_minutes == 492
+    assert sessions[1].time_out is None
+
+    context.attendance.time_out(employee, frozen.at(18, 0))
+    day = context.attendance.record_for_today(employee)
+    assert day.session_count == 2
+    assert day.duration_minutes == 532  # 8h 12m + 40m
+    assert day.status == "closed"
 
 
 def test_inactive_employee_cannot_time_in(context, admin, employee, frozen):
@@ -711,3 +725,35 @@ def test_source_labels(context):
     assert context.attendance.source_label("phone") == "Phone"
     assert context.attendance.source_label("correction") == "Admin correction"
     assert context.attendance.source_label("mystery") == "Mystery"
+
+
+# -- split shifts ------------------------------------------------------------
+def test_week_progress_counts_a_split_shift_once(context, admin, employee, frozen):
+    context.attendance.time_in(employee, frozen.at(9, 0))
+    context.attendance.time_out(employee, frozen.at(11, 0))
+    context.attendance.time_in(employee, frozen.at(13, 0))
+    frozen.reference = frozen.reference.replace(hour=14, minute=0)
+
+    progress = context.attendance.week_progress(employee)
+    assert progress.worked_minutes == 180  # 2h closed + 1h live
+    day = next(day for day in progress.days if day.minutes)
+    assert day.minutes == 180
+    assert day.sessions == 2
+    assert day.time_in == frozen.at(9, 0)
+    assert day.time_out == frozen.at(11, 0)
+
+
+def test_dashboard_counts_a_split_shift_without_restarting_the_day(
+    context, admin, employee, frozen
+):
+    context.attendance.time_in(employee, frozen.at(9, 0))
+    context.attendance.time_out(employee, frozen.at(11, 0))
+    context.attendance.time_in(employee, frozen.at(13, 0))
+
+    summary = context.attendance.dashboard(moment=frozen.at(14, 0))
+    row = next(r for r in summary.rows if r.employee.employee_id == employee.employee_id)
+    assert summary.today_minutes == 180
+    assert row.today_minutes == 180
+    assert row.time_in == frozen.at(9, 0)
+    assert row.time_out == frozen.at(11, 0)
+    assert row.status == "open"

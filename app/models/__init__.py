@@ -15,6 +15,7 @@ from app.models.attendance import (
     ATTENDANCE_CLOSED,
     ATTENDANCE_MISSING,
     ATTENDANCE_OPEN,
+    AttendanceDay,
     AttendanceRecord,
     AttendanceStatus,
     ClockResult,
@@ -34,6 +35,7 @@ from app.models.settings import AppSettings, SettingSpec
 __all__ = [
     "Admin",
     "AdminSession",
+    "AttendanceDay",
     "AttendanceRecord",
     "AttendanceStatus",
     "ATTENDANCE_CLOSED",

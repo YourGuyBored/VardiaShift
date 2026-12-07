@@ -141,9 +141,13 @@ def test_weekly_report_last_week(context, admin, team, frozen):
 
 # -- monthly -----------------------------------------------------------------
 def test_monthly_report_details(context, admin, team, frozen):
-    from app.utils.time_utils import TimeUtils
+    from app.utils.time_utils import WorkWeek
 
-    window = TimeUtils().month_bounds(frozen.reference.date())
+    # The fixture works Monday and Tuesday. Use an explicit two-day window so
+    # the totals do not change when the fixture's Monday falls at a month end.
+    window = WorkWeek(
+        frozen.reference.date(), frozen.reference.date() + timedelta(days=1)
+    )
     report = context.reports.monthly_report(window)
     assert report.headers[0] == "Date"
     assert report.rows

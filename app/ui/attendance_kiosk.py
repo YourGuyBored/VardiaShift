@@ -913,11 +913,12 @@ class KioskWindow(QMainWindow):
             f"{result.employee_code}"
             + (f"  •  {result.department}" if result.department else "")
         )
+        day_minutes = result.day_minutes or result.session_minutes
         lines = [
             f"Time out: {clock.format_time(result.timestamp)}",
             "",
             self._tr("Today's work time"),
-            clock.format_duration(result.session_minutes),
+            clock.format_duration(day_minutes),
             "",
             kiosk_week_line(
                 clock.format_duration(result.weekly_minutes),

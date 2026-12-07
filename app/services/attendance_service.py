@@ -15,6 +15,7 @@ from app.models.attendance import (
     ATTENDANCE_CLOSED,
     ATTENDANCE_MISSING,
     ATTENDANCE_OPEN,
+    AttendanceDay,
     AttendanceRecord,
     AttendanceStatus,
     ClockResult,
@@ -73,6 +74,19 @@ class ClockError(Exception):
 
 class ClockOutcome:
     """Alias kept for readability at call sites."""
+
+
+@dataclass
+class ScheduleMetrics:
+    """Per-block lateness, early-out and uncovered scheduled time."""
+
+    late_minutes: int = 0
+    early_minutes: int = 0
+    missing_minutes: int = 0
+    absent_blocks: int = 0
+    block_count: int = 0
+    has_sessions: bool = False
+    issues: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -268,18 +282,13 @@ class AttendanceService:
         employee = self._ensure_clockable(employee)
 
         existing = self.repos.attendance.get_for_date(employee.employee_id, work_date)
-        if existing is not None:
-            if existing.time_out:
-                raise ClockError(
-                    f"{employee.full_name} already completed today's session "
-                    f"(in {self.clock.format_time(existing.time_in)}, "
-                    f"out {self.clock.format_time(existing.time_out)}).",
-                    ERR_ALREADY_TIMED_OUT,
-                    "Already Timed Out",
-                )
+        if existing is not None and existing.is_open:
+            open_session = self.repos.attendance.open_session_for(
+                employee.employee_id, work_date
+            )
             raise ClockError(
                 f"{employee.full_name} is already clocked in. Time In: "
-                f"{self.clock.format_time(existing.time_in)}.",
+                f"{self.clock.format_time(open_session.time_in if open_session else existing.time_in)}.",
                 ERR_ALREADY_TIMED_IN,
                 "Already Timed In",
             )
@@ -313,21 +322,26 @@ class AttendanceService:
                 note=combined_note,
             )
         except sqlite3.IntegrityError as exc:
-            # A concurrent request won the race for today's row. Re-read and
-            # report the real state instead of leaking a database error.
-            raced = self.repos.attendance.get_for_date(employee.employee_id, work_date)
+            # The partial unique index allows only one open session per
+            # employee. A concurrent request won that race; re-read and report
+            # the real state instead of leaking a database error.
+            raced = self.repos.attendance.open_session_for(employee.employee_id)
             if raced is not None:
-                if raced.time_out:
+                if raced.work_date == work_date:
                     raise ClockError(
-                        f"{employee.full_name} already completed today's session.",
-                        ERR_ALREADY_TIMED_OUT,
-                        "Already Timed Out",
+                        f"{employee.full_name} is already clocked in. Time In: "
+                        f"{self.clock.format_time(raced.time_in)}.",
+                        ERR_ALREADY_TIMED_IN,
+                        "Already Timed In",
                     ) from exc
                 raise ClockError(
-                    f"{employee.full_name} is already clocked in. Time In: "
-                    f"{self.clock.format_time(raced.time_in)}.",
-                    ERR_ALREADY_TIMED_IN,
-                    "Already Timed In",
+                    f"{employee.full_name} has an unfinished session from "
+                    f"{self.clock.format_date(raced.work_date)} "
+                    f"(Time In {self.clock.format_time(raced.time_in)}). "
+                    "An administrator must close it before a new session can "
+                    "start.",
+                    ERR_SESSION_CONFLICT,
+                    "Unfinished Session",
                 ) from exc
             raise
         week = self.week_progress(employee, self.clock.week_bounds())
@@ -373,39 +387,33 @@ class AttendanceService:
         work_date = moment.strftime("%Y-%m-%d")
         employee = self._ensure_clockable(employee)
 
-        record = self.repos.attendance.get_for_date(employee.employee_id, work_date)
-        if record is None or record.time_in is None:
-            fallback = next(
-                (
-                    r
-                    for r in self.repos.attendance.open_sessions()
-                    if r.employee_id == employee.employee_id
-                ),
-                None,
-            )
-            if fallback is None:
+        record = self.repos.attendance.open_session_for(employee.employee_id, work_date)
+        if record is None:
+            # A forgotten session from an earlier day may still be open.
+            record = self.repos.attendance.open_session_for(employee.employee_id)
+        if record is None:
+            day = self.repos.attendance.get_for_date(employee.employee_id, work_date)
+            if day is not None and day.time_out is not None:
                 raise ClockError(
-                    f"{employee.full_name} has not clocked in yet today. "
-                    "Scan the employee QR, then the Time In QR.",
-                    ERR_NOT_TIMED_IN,
-                    "Not Timed In",
+                    f"{employee.full_name} already clocked out at "
+                    f"{self.clock.format_time(day.time_out)} "
+                    f"(worked {self.clock.format_duration(day.duration_minutes)}).",
+                    ERR_ALREADY_TIMED_OUT,
+                    "Already Timed Out",
                 )
-            record = fallback
-            work_date = record.work_date
-
-        if record.time_out:
             raise ClockError(
-                f"{employee.full_name} already clocked out at "
-                f"{self.clock.format_time(record.time_out)} "
-                f"(worked {self.clock.format_duration(record.duration_minutes)}).",
-                ERR_ALREADY_TIMED_OUT,
-                "Already Timed Out",
+                f"{employee.full_name} has not clocked in yet today. "
+                "Scan the employee QR, then the Time In QR.",
+                ERR_NOT_TIMED_IN,
+                "Not Timed In",
             )
+        work_date = record.work_date
 
         minutes = TimeUtils.duration_minutes(record.time_in, moment)
         self.repos.attendance.close_session(
             record.attendance_id, TimeUtils.to_iso(moment), minutes, note, source
         )
+        day = self.repos.attendance.get_for_date(employee.employee_id, work_date)
         week = self.week_progress(employee, self.clock.week_bounds())
         return ClockResult(
             success=True,
@@ -418,6 +426,7 @@ class AttendanceService:
             timestamp=moment,
             previous_time_in=TimeUtils.parse(record.time_in),
             session_minutes=minutes,
+            day_minutes=(day.duration_minutes or 0) if day else minutes,
             message="Today's work time",
             weekly_minutes=week.worked_minutes,
             weekly_goal_minutes=week.goal_minutes,
@@ -479,7 +488,9 @@ class AttendanceService:
         self._log_scan(payload_text, kind, None, False, reason[:160], self.today().isoformat())
 
     # -- status queries ------------------------------------------------------
-    def record_for_today(self, employee: Employee, moment: datetime | None = None) -> AttendanceRecord | None:
+    def record_for_today(
+        self, employee: Employee, moment: datetime | None = None
+    ) -> AttendanceDay | None:
         return self.repos.attendance.get_for_date(
             employee.employee_id, self._today_str(moment)
         )
@@ -502,12 +513,17 @@ class AttendanceService:
             lines.append(f"Time In: {clock.format_time(record.time_in)}")
         if record.time_out:
             lines.append(f"Time Out: {clock.format_time(record.time_out)}")
-            lines.append(f"Today's Work Time: {clock.format_duration(record.duration_minutes)}")
-        else:
+        if record.session_count > 1:
+            lines.append(f"Sessions today: {record.session_count}")
+        if record.is_open and record.open_since:
             elapsed = TimeUtils.elapsed_minutes(
-                TimeUtils.parse(record.time_in) or self.now(), self.now()
+                TimeUtils.parse(record.open_since) or self.now(), self.now()
             )
             lines.append(f"Working for: {clock.format_duration(elapsed)}")
+        if record.sessions:
+            lines.append(
+                f"Today's Work Time: {clock.format_duration(record.minutes_at(self.now()))}"
+            )
         return lines
 
     # -- aggregates ----------------------------------------------------------
@@ -552,8 +568,9 @@ class AttendanceService:
                 last_out = TimeUtils.parse(totals["last_out"])
                 if int(totals["open_sessions"] or 0) > 0:
                     status = ATTENDANCE_OPEN
-                    if key == today_str and first_in:
-                        minutes += TimeUtils.elapsed_minutes(first_in, now)
+                    open_since = TimeUtils.parse(totals.get("open_since"))
+                    if key == today_str and open_since:
+                        minutes += TimeUtils.elapsed_minutes(open_since, now)
                 elif totals["minutes"] is not None:
                     status = ATTENDANCE_CLOSED
             days.append(
@@ -637,13 +654,19 @@ class AttendanceService:
             today_minutes += day_minutes
             week_minutes += wk_minutes
 
-            own_row = own_shifts.get(assignments.get(employee.employee_id, -1))
-            if own_row is not None:
-                own = Shift.from_row(own_row)
-                shift = own if own.covers(work_day) else None
+            shift_ids = assignments.get(employee.employee_id, [])
+            if shift_ids:
+                shifts = []
+                for shift_id in shift_ids:
+                    row = own_shifts.get(shift_id)
+                    if row is None:
+                        continue
+                    shift = Shift.from_row(row)
+                    if shift.covers(work_day):
+                        shifts.append(shift)
             else:
-                shift = org_shift
-            schedule_text = self._schedule_text(employee, record, now, shift)
+                shifts = [org_shift]
+            schedule_text = self._schedule_text(employee, record, now, shifts)
             leave_row = leaves_today.get(employee.employee_id)
             if leave_row is not None:
                 schedule_text = f"On leave ({leave_label(leave_row['kind'])})"
@@ -655,12 +678,12 @@ class AttendanceService:
                     status = ATTENDANCE_MISSING
                     missing_flag = True
                     missing += 1
+                elif record.is_open:
+                    status = ATTENDANCE_OPEN
+                    working += 1
                 elif record.time_out:
                     status = ATTENDANCE_CLOSED
                     closed += 1
-                else:
-                    status = ATTENDANCE_OPEN
-                    working += 1
 
             rows.append(
                 EmployeeToday(
@@ -720,47 +743,62 @@ class AttendanceService:
         except Exception:  # pragma: no cover - the table must still draw
             return {record.attendance_id: "-" for record in records}
 
-        leaves_by_day: dict[str, dict[int, dict]] = {}
+        # A split shift has several session rows for one employee/day. Resolve
+        # the day once, then copy its verdict to each visible session.
+        grouped: dict[tuple[int, str], list[AttendanceRecord]] = {}
         for record in records:
+            grouped.setdefault((record.employee_id, record.work_date), []).append(record)
+
+        leaves_by_day: dict[str, dict[int, dict]] = {}
+        for (employee_id, work_date), sessions in grouped.items():
             try:
-                day = date.fromisoformat(record.work_date)
-                if record.work_date not in leaves_by_day:
-                    leaves_by_day[record.work_date] = self.repos.leave.for_date(
-                        record.work_date
-                    )
-                leave_row = leaves_by_day[record.work_date].get(record.employee_id)
+                day = date.fromisoformat(work_date)
+                if work_date not in leaves_by_day:
+                    leaves_by_day[work_date] = self.repos.leave.for_date(work_date)
+                leave_row = leaves_by_day[work_date].get(employee_id)
                 if leave_row is not None:
-                    notes[record.attendance_id] = (
-                        f"On leave ({leave_label(leave_row['kind'])})"
-                    )
-                    continue
-
-                own = own_shifts.get(assignments.get(record.employee_id, -1))
-                if own is not None:
-                    shift = own if own.covers(day) else None
+                    text = f"On leave ({leave_label(leave_row['kind'])})"
                 else:
-                    shift = org_shift
-                if shift is None:
-                    notes[record.attendance_id] = "Day off"
-                    continue
-
-                issues = self.schedule_issues(
-                    record.employee_id,
-                    day,
-                    record,
-                    shift=shift,
-                    moment=clock_now,
-                    on_leave=False,
-                )
-                notes[record.attendance_id] = ", ".join(issues) if issues else "-"
+                    shift_ids = assignments.get(employee_id, [])
+                    if shift_ids:
+                        shifts = [
+                            own_shifts[shift_id]
+                            for shift_id in shift_ids
+                            if shift_id in own_shifts
+                            and own_shifts[shift_id].covers(day)
+                        ]
+                    else:
+                        shifts = [org_shift]
+                    if not shifts:
+                        text = "Day off"
+                    else:
+                        day_record = AttendanceDay.from_sessions(sessions)
+                        issues = self.schedule_issues(
+                            employee_id,
+                            day,
+                            day_record,
+                            shifts=shifts,
+                            moment=clock_now,
+                            on_leave=False,
+                        )
+                        text = ", ".join(issues) if issues else "-"
             except Exception:  # pragma: no cover - the table must still draw
-                notes[record.attendance_id] = "-"
+                text = "-"
+            for record in sessions:
+                notes[record.attendance_id] = text
         return notes
 
+    def assigned_shifts(self, employee_id: int) -> list[Shift]:
+        """Every named shift assigned to the employee, sorted by name."""
+        return [
+            Shift.from_row(row)
+            for row in self.repos.shifts.assignments_for(employee_id)
+        ]
+
     def assigned_shift(self, employee_id: int) -> Shift | None:
-        """The employee's own shift, or None when they follow the organisation shift."""
-        row = self.repos.shifts.assignment_for(employee_id)
-        return Shift.from_row(row) if row else None
+        """The first assigned shift, kept for single-shift callers."""
+        shifts = self.assigned_shifts(employee_id)
+        return shifts[0] if shifts else None
 
     def organisation_shift(self) -> Shift:
         """The Settings-wide shift as a Shift value; it applies every day.
@@ -778,41 +816,52 @@ class AttendanceService:
             days=",".join(str(day) for day in range(7)),
         )
 
+    def scheduled_shifts(
+        self, employee_id: int, day: date, organiser: Shift | None = None
+    ) -> list[Shift]:
+        """The shift blocks that govern this employee on this day.
+
+        Their assigned shifts on days those shifts cover; the organisation
+        shift on every day when they have no assignment; an empty list (a day
+        off) when their assigned shifts do not cover the date.
+        """
+        own = self.assigned_shifts(employee_id)
+        if own:
+            return [shift for shift in own if shift.covers(day)]
+        return [organiser or self.organisation_shift()]
+
     def scheduled_shift(
         self, employee_id: int, day: date, organiser: Shift | None = None
     ) -> Shift | None:
-        """The shift that governs this employee on this day.
+        """The first block that governs this employee, or None on a day off."""
+        shifts = self.scheduled_shifts(employee_id, day, organiser)
+        return shifts[0] if shifts else None
 
-        Their assigned shift on its working days, the organisation shift on
-        every day when they have no assignment, and None (a day off) when
-        their assigned shift does not cover the date.
-        """
-        own = self.assigned_shift(employee_id)
-        if own is not None:
-            return own if own.covers(day) else None
-        return organiser or self.organisation_shift()
-
-    def schedule_issues(
+    def schedule_metrics(
         self,
         employee_id: int,
         day: date,
-        record: AttendanceRecord | None = None,
+        record: AttendanceDay | AttendanceRecord | None = None,
         shift: Shift | None = None,
+        shifts: list[Shift] | None = None,
         moment: datetime | None = None,
         on_leave: bool | None = None,
-    ) -> list[str]:
-        """Late / Early out / No show against the day's schedule, grace aware.
+    ) -> ScheduleMetrics:
+        """Evaluate every scheduled block for one employee and day.
 
-        ``shift`` may be handed in when the caller already resolved it (the
-        dashboard resolves once for the whole crew). An unclosed session is
-        not an early out; the Missing Time Out pill covers that state.
-        ``on_leave`` may be handed in too, so a caller that already read the
-        day's leave does not read it again for every row.
+        Late is measured from each block's start, early-out from each block's
+        end, and ``missing_minutes`` is the scheduled time no session covers.
+        A session that spans the gap between two blocks covers both; a person
+        who works outside a block does not get credit for it.
         """
-        if shift is None:
-            shift = self.scheduled_shift(employee_id, day)
-        if shift is None:
-            return []
+        if shifts is None:
+            if shift is not None:
+                shifts = [shift]
+            else:
+                shifts = self.scheduled_shifts(employee_id, day)
+        metrics = ScheduleMetrics(block_count=len(shifts))
+        if not shifts:
+            return metrics
         # Approved leave stands the whole schedule down for that day,
         # whatever the employee actually did (hours still record normally).
         if on_leave is None:
@@ -823,30 +872,145 @@ class AttendanceService:
                 is not None
             )
         if on_leave:
-            return []
+            return metrics
+
         if record is None:
-            record = self.repos.attendance.get_for_date(employee_id, day.strftime("%Y-%m-%d"))
+            record = self.repos.attendance.get_for_date(
+                employee_id, day.strftime("%Y-%m-%d")
+            )
+        if isinstance(record, AttendanceDay):
+            day_record = record
+        elif record is not None:
+            day_record = AttendanceDay.from_sessions([record])
+        else:
+            day_record = AttendanceDay(
+                employee_id=employee_id, work_date=day.isoformat()
+            )
+        sessions = day_record.sessions
+        metrics.has_sessions = bool(sessions)
+
         clock = self.clock
         now = moment or self.now()
         grace = self.settings.settings.grace_period_minutes
-        window_start, window_end = scheduled_window(shift, day)
-        issues: list[str] = []
+        total_worked = 0
+        for session in sessions:
+            start = TimeUtils.parse(session.time_in)
+            if start is None:
+                continue
+            end = TimeUtils.parse(session.time_out) if session.time_out else now
+            if end is not None:
+                total_worked += max(0, TimeUtils.elapsed_minutes(start, end))
 
-        time_in = TimeUtils.parse(record.time_in) if record is not None else None
-        time_out = TimeUtils.parse(record.time_out) if record is not None else None
-        if time_in is None:
-            if now > window_start + timedelta(minutes=grace):
-                issues.append("No show")
-            return issues
-        if time_in > window_start + timedelta(minutes=grace):
-            late = TimeUtils.elapsed_minutes(window_start, time_in) - grace
-            if late > 0:
-                issues.append(f"Late {clock.short_duration(late)}")
-        if time_out is not None and time_out < window_end - timedelta(minutes=grace):
-            short = TimeUtils.elapsed_minutes(time_out, window_end) - grace
-            if short > 0:
-                issues.append(f"Early out {clock.short_duration(short)}")
-        return issues
+        for scheduled in shifts:
+            window_start, window_end = scheduled_window(scheduled, day)
+            block_minutes = scheduled.duration_minutes()
+            overlaps: list[tuple[AttendanceRecord, datetime, datetime]] = []
+            for session in sessions:
+                start = TimeUtils.parse(session.time_in)
+                if start is None:
+                    continue
+                end = TimeUtils.parse(session.time_out) if session.time_out else now
+                if end is None:
+                    end = now
+                overlap_start = max(start, window_start)
+                overlap_end = min(end, window_end)
+                if overlap_end > overlap_start:
+                    overlaps.append((session, overlap_start, overlap_end))
+
+            if not overlaps:
+                # A scan can arrive exactly at the moment we evaluate it, so
+                # the open interval is zero length. Its start still decides
+                # lateness; only an actually missing session is a no-show.
+                starts = [
+                    value
+                    for value in (
+                        TimeUtils.parse(session.time_in) for session in sessions
+                    )
+                    if value is not None and window_start <= value < window_end
+                ]
+                if starts:
+                    first_start = min(starts)
+                    if first_start > window_start + timedelta(minutes=grace):
+                        late = (
+                            TimeUtils.elapsed_minutes(window_start, first_start)
+                            - grace
+                        )
+                        if late > 0:
+                            metrics.late_minutes += late
+                    continue
+                if now > window_start + timedelta(minutes=grace):
+                    metrics.absent_blocks += 1
+                    metrics.missing_minutes += block_minutes
+                continue
+
+            first_start = min(item[1] for item in overlaps)
+            last_end = max(item[2] for item in overlaps)
+            any_open = any(item[0].is_open for item in overlaps)
+
+            if first_start > window_start + timedelta(minutes=grace):
+                late = TimeUtils.elapsed_minutes(window_start, first_start) - grace
+                if late > 0:
+                    metrics.late_minutes += late
+            if (
+                not any_open
+                and last_end < window_end - timedelta(minutes=grace)
+            ):
+                early = TimeUtils.elapsed_minutes(last_end, window_end) - grace
+                if early > 0:
+                    metrics.early_minutes += early
+
+            # One shift keeps the old whole-day behaviour: early arrival can
+            # offset an early departure, and the shortfall is measured against
+            # total time worked. A split shift is judged block by block, so
+            # time in one block cannot paper over a gap in another.
+            if len(shifts) == 1:
+                metrics.missing_minutes = max(0, block_minutes - total_worked)
+            elif not any_open or now > window_end:
+                covered = sum(
+                    TimeUtils.elapsed_minutes(item[1], item[2])
+                    for item in overlaps
+                )
+                metrics.missing_minutes += max(0, block_minutes - covered)
+
+        if metrics.late_minutes:
+            metrics.issues.append(f"Late {clock.short_duration(metrics.late_minutes)}")
+        if metrics.early_minutes:
+            metrics.issues.append(
+                f"Early out {clock.short_duration(metrics.early_minutes)}"
+            )
+        if metrics.absent_blocks:
+            if metrics.absent_blocks == 1 and metrics.block_count == 1:
+                metrics.issues.append("No show")
+            else:
+                plural = "s" if metrics.absent_blocks != 1 else ""
+                metrics.issues.append(f"No show ({metrics.absent_blocks} block{plural})")
+        return metrics
+
+    def schedule_issues(
+        self,
+        employee_id: int,
+        day: date,
+        record: AttendanceDay | AttendanceRecord | None = None,
+        shift: Shift | None = None,
+        shifts: list[Shift] | None = None,
+        moment: datetime | None = None,
+        on_leave: bool | None = None,
+    ) -> list[str]:
+        """Late / Early out / No show against the day's schedule, grace aware.
+
+        ``shift`` is the old single-block entry point; ``shifts`` accepts the
+        list a split shift needs. An unclosed session is not an early out;
+        the Missing Time Out pill covers that state.
+        """
+        return self.schedule_metrics(
+            employee_id,
+            day,
+            record=record,
+            shift=shift,
+            shifts=shifts,
+            moment=moment,
+            on_leave=on_leave,
+        ).issues
 
     def late_scans(self, start: date, end: date) -> list[tuple[int, str]]:
         """Every late scan in the window as (employee_id, work_date) pairs.
@@ -858,43 +1022,61 @@ class AttendanceService:
         is resolved in one pass of bulk reads, so callers may use this on
         every repaint.
         """
-        clock = self.clock
         if end < start:
             start, end = end, start
         start_key = start.strftime("%Y-%m-%d")
         end_key = end.strftime("%Y-%m-%d")
-        grace = self.settings.settings.grace_period_minutes
+        now = self.now()
 
-        records = self.repos.attendance.list_for_range(start_key, end_key)
-        if not records:
+        days = self.repos.attendance.days_for_range(start_key, end_key)
+        if not days:
             return []
         on_leave = set(self.repos.leave.for_range(start_key, end_key).keys())
-        own = {int(row["shift_id"]): row for row in self.repos.shifts.list_all()}
+        own = {int(row["shift_id"]): Shift.from_row(row) for row in self.repos.shifts.list_all()}
         assignments = self.repos.shifts.assignments_map()
         organiser = self.organisation_shift()
 
         late: list[tuple[int, str]] = []
-        for record in records:
-            if not record.time_in:
-                continue
-            key = record.work_date
+        for day_record in days:
+            key = day_record.work_date
             try:
                 day = date.fromisoformat(key)
             except ValueError:
                 continue
-            if (record.employee_id, key) in on_leave:
+            if (day_record.employee_id, key) in on_leave:
                 continue
-            assigned_row = own.get(assignments.get(record.employee_id, -1))
-            if assigned_row is not None:
-                shift = Shift.from_row(assigned_row)
-                if not shift.covers(day):
-                    continue
+            shift_ids = assignments.get(day_record.employee_id, [])
+            if shift_ids:
+                shifts = [
+                    own[shift_id]
+                    for shift_id in shift_ids
+                    if shift_id in own and own[shift_id].covers(day)
+                ]
             else:
-                shift = organiser
-            window_start, _ = scheduled_window(shift, day)
-            time_in = TimeUtils.parse(record.time_in)
-            if time_in is not None and time_in > window_start + timedelta(minutes=grace):
-                late.append((record.employee_id, key))
+                shifts = [organiser]
+            if not shifts:
+                continue
+            # A test or a correction can record a scan just ahead of the
+            # service clock. Judge lateness at the latest scan on the day so
+            # that scan is still compared with its block.
+            session_times = [
+                TimeUtils.parse(session.time_in)
+                for session in day_record.sessions
+                if session.time_in
+            ]
+            day_now = max(
+                [now] + [value for value in session_times if value is not None]
+            )
+            metrics = self.schedule_metrics(
+                day_record.employee_id,
+                day,
+                record=day_record,
+                shifts=shifts,
+                moment=day_now,
+                on_leave=False,
+            )
+            if metrics.late_minutes > 0:
+                late.append((day_record.employee_id, key))
         return late
 
     def lateness_by_day(self, start: date, end: date) -> dict[str, int]:
@@ -911,13 +1093,23 @@ class AttendanceService:
             by_employee[employee_id] = by_employee.get(employee_id, 0) + 1
         return by_employee
 
-    def _schedule_text(self, employee, record, now: datetime, shift: Shift | None) -> str:
+    def _schedule_text(
+        self,
+        employee,
+        record: AttendanceDay | None,
+        now: datetime,
+        shifts: list[Shift],
+    ) -> str:
         """One dashboard cell: the day's schedule verdict or "-"."""
-        if shift is None:
+        if not shifts:
             return "Day off"
         try:
             issues = self.schedule_issues(
-                employee.employee_id, now.date(), record, shift=shift, moment=now
+                employee.employee_id,
+                now.date(),
+                record,
+                shifts=shifts,
+                moment=now,
             )
         except Exception:  # pragma: no cover - a broken schedule must not eat the table
             return "-"
@@ -936,20 +1128,42 @@ class AttendanceService:
         return threshold + timedelta(minutes=self.settings.settings.grace_period_minutes)
 
     def refresh_missing_timeouts(self, moment: datetime | None = None) -> int:
-        """Flag open sessions that have run past the shift end + grace period."""
+        """Flag open sessions that have run past their block end + grace.
+
+        A split shift has more than one end time. The session is matched to
+        the block it started in, or to the next block when it started in the
+        gap, so a forgotten morning session is flagged at lunchtime instead
+        of waiting for the afternoon block to finish.
+        """
         now = moment or self.now()
-        threshold = self.missing_timeout_threshold(now)
+        grace = timedelta(minutes=self.settings.settings.grace_period_minutes)
+        organiser = self.organisation_shift()
         flagged = 0
         for record in self.repos.attendance.open_sessions():
             time_in = TimeUtils.parse(record.time_in)
             if time_in is None:
                 continue
-            if time_in.date() == now.date():
-                end_of_day = time_in.replace(hour=threshold.hour, minute=threshold.minute)
-                limit = end_of_day if threshold.date() == now.date() else time_in + timedelta(days=1)
+            try:
+                work_day = date.fromisoformat(record.work_date)
+            except ValueError:
+                work_day = time_in.date()
+            shifts = self.scheduled_shifts(record.employee_id, work_day, organiser)
+            if not shifts:
+                # Worked on a scheduled day off: still do not leave the
+                # session open forever. The organisation shift is the fallback.
+                shifts = [organiser]
+            windows = [
+                scheduled_window(shift, work_day) for shift in shifts
+            ]
+            containing = [
+                end for start, end in windows if start <= time_in < end
+            ]
+            if containing:
+                limit = min(containing) + grace
             else:
-                limit = time_in + timedelta(days=1)
-                limit = limit.replace(hour=threshold.hour, minute=threshold.minute)
+                upcoming = [end for start, end in windows if time_in < start]
+                fallback_end = max(end for _, end in windows)
+                limit = (min(upcoming) if upcoming else fallback_end) + grace
             if now > limit and record.status != ATTENDANCE_MISSING:
                 self.repos.attendance.set_status(record.attendance_id, ATTENDANCE_MISSING)
                 flagged += 1
@@ -1097,18 +1311,42 @@ class AttendanceService:
     ) -> AttendanceRecord:
         if not reason.strip():
             raise ValueError("Please provide a reason for this correction.")
-        existing = self.repos.attendance.get_for_date(employee.employee_id, work_date)
-        if existing is not None:
-            return self.correct_attendance(
-                existing.attendance_id,
-                admin_username,
-                time_in=time_in,
-                time_out=time_out,
-                reason=reason,
-            )
-        attendance_id = self.repos.attendance.create_record_for_date(
-            employee.employee_id, work_date, time_in, time_out, admin_username, f"Added: {reason}"
+        new_start = TimeUtils.parse(time_in)
+        new_end = TimeUtils.parse(time_out)
+        existing_sessions = self.repos.attendance.sessions_for_date(
+            employee.employee_id, work_date
         )
+        if new_start is not None and new_end is not None:
+            for session in existing_sessions:
+                stored_start = TimeUtils.parse(session.time_in)
+                stored_end = TimeUtils.parse(session.time_out)
+                if stored_start is None:
+                    continue
+                if stored_end is None:
+                    stored_end = new_end
+                if new_start < stored_end and stored_start < new_end:
+                    return self.correct_attendance(
+                        session.attendance_id,
+                        admin_username,
+                        time_in=time_in,
+                        time_out=time_out,
+                        reason=reason,
+                    )
+        if any(session.is_open for session in existing_sessions):
+            raise ValueError(
+                "That day already has an open session. Close it before adding "
+                "another session."
+            )
+        try:
+            attendance_id = self.repos.attendance.create_record_for_date(
+                employee.employee_id, work_date, time_in, time_out,
+                admin_username, f"Added: {reason}",
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                "That day already has an open session. Close it before adding "
+                "another session."
+            ) from exc
         clock = self.clock
         self.repos.audit.log(
             ACTION_ATTENDANCE_CORRECT,

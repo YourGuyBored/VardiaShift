@@ -305,6 +305,15 @@ it. Quitting VardiaShift itself always works without a password.
 Settings → Attendance and one employee scan is enough - VardiaShift records
 time-in when the employee is not working, and time-out when they are.
 
+**Split shifts:** on the Employees page, tick every named shift an employee
+works instead of choosing just one. For example, a student assistant can have
+a morning block and an afternoon block. Each clock-in and clock-out pair is
+stored as its own session, with the day's total shown on the dashboard and
+reports.
+Late, early-out and missing hours are judged against each block, so a short
+morning cannot hide a missed afternoon. An employee with no shifts ticked
+still follows the organisation-wide shift from Settings.
+
 **Arriving:**
 
 1. Scan your personal employee QR.
@@ -388,9 +397,10 @@ install, no accounts, no typing:
 
 Both buttons are always shown, so an employee never has to guess. Each works
 only once per page load, and pressing the wrong one is refused with a plain
-message rather than recording the opposite action - VardiaShift still enforces
-one session per day, so a second time-in or a time-out with no open session
-is rejected either way.
+message rather than recording the opposite action. A second time-in while a
+block is still open, or a time-out with no open block, is rejected. A finished
+block can be followed by another time-in later the same day, which is how a
+split shift is recorded.
 
 The service only runs while enabled and only listens on this computer's own
 networks (no UPnP, no port forwarding, no cloud). Turning the feature off in
@@ -693,6 +703,10 @@ VardiaShift is being built out in stages. Roughly in order:
   no-show flags~~ done: named shifts on the Shifts page, assigned per
   employee, with Late, Early out, No show and Day off shown on the
   dashboard, the attendance tables and the tardiness report.
+* ~~Split shifts for employees whose day is not one continuous block~~ done:
+  tick several named shifts on an employee, and every clock-in becomes its
+  own session. Per-block lateness, early-out and missing hours feed the
+  dashboard and the tardiness report.
 * ~~Leave tracking (sick, vacation, holiday, other) entered by an
   administrator~~ done: a Leave button on each employee opens their
   approved days off, and a leave day stands the whole schedule down

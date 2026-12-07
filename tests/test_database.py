@@ -335,3 +335,42 @@ def test_open_qr_folder(context, monkeypatch):
     assert qr_dir.exists()
     assert revealed == [qr_dir]
 
+
+
+def test_migration_to_split_shifts_preserves_data_and_allows_more(
+    context, admin, employee, frozen
+):
+    from app.database.migrations import current_version, migrate, set_meta
+
+    morning = context.shifts.create_shift("Morning", "08:00", "11:00", "0,1", "admin")
+    afternoon = context.shifts.create_shift(
+        "Afternoon", "13:00", "16:00", "0,1", "admin"
+    )
+    context.shifts.assign(employee, morning.shift_id, "admin")
+    context.attendance.time_in(employee, frozen.at(9, 0))
+    context.attendance.time_out(employee, frozen.at(11, 0))
+
+    # Simulate a schema-10 install and run the in-place upgrade.
+    set_meta(context.database, "schema_version", "10")
+    assert migrate(context.database) == SCHEMA_VERSION
+    assert current_version(context.database) == SCHEMA_VERSION
+
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == [
+        morning.shift_id
+    ]
+    sessions = context.repositories.attendance.sessions_for_date(
+        employee.employee_id, frozen.reference.date().isoformat()
+    )
+    assert len(sessions) == 1
+    assert sessions[0].duration_minutes == 120
+
+    context.shifts.assign_many(
+        employee, [morning.shift_id, afternoon.shift_id], "admin"
+    )
+    context.attendance.time_in(employee, frozen.at(13, 0))
+    context.attendance.time_out(employee, frozen.at(16, 0))
+    assert context.attendance.record_for_today(employee).session_count == 2
+
+    tables = context.database.table_names()
+    assert "attendance_new" not in tables
+    assert "employee_shifts_new" not in tables

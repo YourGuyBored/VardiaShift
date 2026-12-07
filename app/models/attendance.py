@@ -114,6 +114,160 @@ class AttendanceRecord:
 
 
 @dataclass
+class AttendanceDay:
+    """One employee's attendance for one date, built from its sessions.
+
+    The ``attendance`` table stores individual sessions. A split shift has
+    more than one row for the same employee and date, so screens that used to
+    show a single daily record build an ``AttendanceDay`` from those rows.
+    The object is never persisted; it is a read model.
+    """
+
+    employee_id: int
+    work_date: str
+    sessions: list[AttendanceRecord] = field(default_factory=list)
+
+    # joined employee fields, copied from the first session
+    employee_code: str = ""
+    full_name: str = ""
+    department: str = ""
+    position: str = ""
+    employee_status: str = "active"
+
+    @classmethod
+    def from_sessions(cls, sessions: list[AttendanceRecord]) -> "AttendanceDay":
+        ordered = sorted(
+            sessions,
+            key=lambda item: (item.time_in or "", item.attendance_id),
+        )
+        first = ordered[0]
+        return cls(
+            employee_id=first.employee_id,
+            work_date=first.work_date,
+            sessions=ordered,
+            employee_code=first.employee_code,
+            full_name=first.full_name,
+            department=first.department,
+            position=first.position,
+            employee_status=first.employee_status,
+        )
+
+    @property
+    def session_count(self) -> int:
+        return len(self.sessions)
+
+    @property
+    def attendance_id(self) -> int:
+        """The row a correction should open by default.
+
+        The open session when there is one, otherwise the last session of the
+        day. Screens that list individual sessions pass their own id instead.
+        """
+        if not self.sessions:
+            return 0
+        for session in reversed(self.sessions):
+            if session.is_open:
+                return session.attendance_id
+        return self.sessions[-1].attendance_id
+
+    @property
+    def time_in(self) -> str | None:
+        values = [session.time_in for session in self.sessions if session.time_in]
+        return min(values) if values else None
+
+    @property
+    def time_out(self) -> str | None:
+        values = [session.time_out for session in self.sessions if session.time_out]
+        return max(values) if values else None
+
+    @property
+    def open_since(self) -> str | None:
+        values = [
+            session.time_in
+            for session in self.sessions
+            if session.is_open and session.time_in
+        ]
+        return min(values) if values else None
+
+    @property
+    def duration_minutes(self) -> int | None:
+        closed = [
+            int(session.duration_minutes)
+            for session in self.sessions
+            if session.duration_minutes is not None
+        ]
+        return sum(closed) if closed else None
+
+    @property
+    def is_open(self) -> bool:
+        return any(session.is_open for session in self.sessions)
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self.sessions) and not self.is_open and self.time_out is not None
+
+    @property
+    def status(self) -> str:
+        if any(session.status == ATTENDANCE_MISSING for session in self.sessions):
+            return ATTENDANCE_MISSING
+        if any(session.is_open for session in self.sessions):
+            return ATTENDANCE_OPEN
+        if self.sessions:
+            return ATTENDANCE_CLOSED
+        return AttendanceStatus.NOT_IN
+
+    @property
+    def status_label(self) -> str:
+        return AttendanceStatus.label(self.status)
+
+    @property
+    def source(self) -> str:
+        return self.sessions[-1].source if self.sessions else ""
+
+    @property
+    def is_corrected(self) -> bool:
+        return any(session.is_corrected for session in self.sessions)
+
+    @property
+    def note(self) -> str:
+        notes: list[str] = []
+        for session in self.sessions:
+            if session.note and session.note not in notes:
+                notes.append(session.note)
+        return " • ".join(notes)
+
+    def minutes_at(self, now: datetime) -> int:
+        """Closed session minutes plus the live part of an open session."""
+        total = int(self.duration_minutes or 0)
+        if self.is_open and self.open_since:
+            started = TimeUtils.parse(self.open_since)
+            if started is not None:
+                total += TimeUtils.elapsed_minutes(started, now)
+        return total
+
+    @property
+    def effective_minutes(self) -> int:
+        return self.minutes_at(datetime.now())
+
+    @property
+    def hours_text(self) -> str:
+        return TimeUtils.format_duration(self.effective_minutes)
+
+    def as_dict(self) -> dict:
+        return {
+            "attendance_id": self.attendance_id,
+            "employee_id": self.employee_id,
+            "date": self.work_date,
+            "time_in": self.time_in,
+            "time_out": self.time_out,
+            "duration": TimeUtils.format_duration(self.effective_minutes),
+            "duration_minutes": self.effective_minutes,
+            "status": self.status_label,
+            "sessions": self.session_count,
+        }
+
+
+@dataclass
 class ClockResult:
     """Outcome of a time-in / time-out attempt."""
 
@@ -127,6 +281,7 @@ class ClockResult:
     timestamp: datetime | None = None
     previous_time_in: datetime | None = None
     session_minutes: int = 0
+    day_minutes: int = 0
     message: str = ""
     error_code: str = ""
     weekly_minutes: int = 0

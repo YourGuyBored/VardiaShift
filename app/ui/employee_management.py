@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -126,19 +128,40 @@ class EmployeeDialog(QDialog):
         layout.addWidget(self._pin_clear)
         layout.addWidget(self._row("Weekly work goal", self._goal, "", "weekly_goal_hours"))
 
-        # Who they work when: blank means the organisation-wide shift from
-        # Settings keeps applying, as it always has.
-        self._shift = Select()
-        self._shift.addItem("Organisation shift", None)
+        # Split shifts: tick every block this person works. Leaving the list
+        # empty keeps the organisation-wide shift from Settings applying.
+        self._shifts = QListWidget()
+        self._shifts.setMinimumHeight(86)
+        self._shifts.setMaximumHeight(132)
+        self._shifts.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        assigned_ids = (
+            set(context.shifts.assigned_shift_ids(employee.employee_id))
+            if employee is not None
+            else set()
+        )
         for shift in context.shifts.list_shifts():
-            self._shift.addItem(shift.summary(), shift.shift_id)
-        if employee is not None:
-            assigned = context.shifts.assigned_shift_id(employee.employee_id)
-            if assigned is not None:
-                index = self._shift.findData(assigned)
-                if index >= 0:
-                    self._shift.setCurrentIndex(index)
-        layout.addWidget(self._row("Shift", self._shift, "", "shift"))
+            item = QListWidgetItem(shift.summary())
+            item.setData(Qt.ItemDataRole.UserRole, shift.shift_id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if shift.shift_id in assigned_ids
+                else Qt.CheckState.Unchecked
+            )
+            self._shifts.addItem(item)
+        shift_host = QWidget()
+        shift_layout = QVBoxLayout(shift_host)
+        shift_layout.setContentsMargins(0, 0, 0, 0)
+        shift_layout.setSpacing(4)
+        shift_layout.addWidget(self._shifts)
+        shift_hint = QLabel(
+            "Tick every block they work. Leave all unticked to follow the "
+            "organisation shift."
+        )
+        shift_hint.setWordWrap(True)
+        shift_hint.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
+        shift_layout.addWidget(shift_hint)
+        layout.addWidget(self._row("Shifts", shift_host))
 
         note = QLabel(
             "A secure personal QR code is generated automatically for every employee."
@@ -166,6 +189,14 @@ class EmployeeDialog(QDialog):
         layout.addWidget(self._buttons)
 
     # -- helpers -------------------------------------------------------------
+    def _selected_shift_ids(self) -> list[int]:
+        ids: list[int] = []
+        for index in range(self._shifts.count()):
+            item = self._shifts.item(index)
+            if item.checkState() == Qt.CheckState.Checked:
+                ids.append(int(item.data(Qt.ItemDataRole.UserRole)))
+        return sorted(ids)
+
     def _row(self, label: str, widget: QWidget, placeholder: str = "", key: str = "") -> QWidget:
         container = QWidget()
         layout = QVBoxLayout(container)
@@ -296,18 +327,18 @@ class EmployeeDialog(QDialog):
             self.context.employees.set_phone_pin(saved, pin, admin_username=username)
         elif self.employee is not None and self._pin_clear.isChecked():
             self.context.employees.clear_phone_pin(saved, admin_username=username)
-        # The shift is applied only to a saved employee, and only when it
-        # actually changed, so re-saving a person never writes a wasted entry.
-        if self._shift.currentData() != self.context.shifts.assigned_shift_id(
-            saved.employee_id
-        ):
+        # The shift list is applied only to a saved employee, and only when
+        # it actually changed, so re-saving a person never writes a wasted
+        # audit entry.
+        selected_shifts = self._selected_shift_ids()
+        if selected_shifts != self.context.shifts.assigned_shift_ids(saved.employee_id):
             try:
-                self.context.shifts.assign(
-                    saved, self._shift.currentData(), admin_username=username
+                self.context.shifts.assign_many(
+                    saved, selected_shifts, admin_username=username
                 )
             except Exception as exc:
                 QMessageBox.information(
-                    self, "Shift not applied", getattr(exc, "message", str(exc))
+                    self, "Shifts not applied", getattr(exc, "message", str(exc))
                 )
         self.accept()
 

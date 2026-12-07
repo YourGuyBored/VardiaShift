@@ -112,39 +112,77 @@ class ShiftService:
     def assign(
         self, employee, shift_id: int | None, admin_username: str = "admin"
     ) -> None:
-        """Put an employee on a shift, or None to fall back to the organisation shift."""
-        if shift_id is not None:
+        """Put an employee on one shift, or None for the organisation shift.
+
+        This is the old single-shift entry point. It deliberately replaces
+        every existing assignment, which keeps existing callers and tests
+        predictable. Use :meth:`assign_many` for a split shift.
+        """
+        self.assign_many(
+            employee,
+            [] if shift_id is None else [shift_id],
+            admin_username,
+        )
+
+    def assign_many(
+        self,
+        employee,
+        shift_ids: list[int] | tuple[int, ...],
+        admin_username: str = "admin",
+    ) -> None:
+        """Replace an employee's shift list with ``shift_ids``.
+
+        An empty list means they follow the organisation shift again. Unknown
+        ids are rejected before anything is written, and the whole list is
+        replaced in one transaction.
+        """
+        wanted = sorted({int(shift_id) for shift_id in shift_ids})
+        targets: list[Shift] = []
+        for shift_id in wanted:
             row = self.repos.shifts.get(shift_id)
             if row is None:
                 raise ShiftServiceError("That shift no longer exists.", "unknown_shift")
-            target = self.to_model(row)
-        else:
-            target = None
-        previous_id = self.repos.shifts.assigned_shift_id(employee.employee_id)
-        self.repos.shifts.set_assignment(employee.employee_id, shift_id)
-        if target is None:
+            targets.append(self.to_model(row))
+
+        previous_ids = self.repos.shifts.assigned_shift_ids(employee.employee_id)
+        if previous_ids == wanted:
+            return
+        self.repos.shifts.set_assignments(employee.employee_id, wanted)
+
+        if not targets:
             description = (
-                f"Removed {employee.employee_code} from their shift; "
+                f"Removed {employee.employee_code} from their shifts; "
                 "they follow the organisation shift again"
             )
+        elif len(targets) == 1:
+            description = f"Assigned {employee.employee_code} to shift '{targets[0].name}'"
         else:
-            description = f"Assigned {employee.employee_code} to shift '{target.name}'"
+            names = ", ".join(target.name for target in targets)
+            description = (
+                f"Assigned {employee.employee_code} to {len(targets)} shifts: {names}"
+            )
         self._log(
             ACTION_SHIFT_ASSIGN,
             admin_username,
             entity_type="employee",
             entity_id=employee.employee_id,
             description=description,
-            old_value=self._assignment_label(previous_id),
-            new_value=self._assignment_label(shift_id),
+            old_value=self._assignment_label(previous_ids),
+            new_value=self._assignment_label(wanted),
         )
 
     def assigned_shift_id(self, employee_id: int) -> int | None:
         return self.repos.shifts.assigned_shift_id(employee_id)
 
+    def assigned_shift_ids(self, employee_id: int) -> list[int]:
+        return self.repos.shifts.assigned_shift_ids(employee_id)
+
     def assigned_shift(self, employee_id: int) -> Shift | None:
         row = self.repos.shifts.assignment_for(employee_id)
         return self.to_model(row) if row else None
+
+    def assigned_shifts(self, employee_id: int) -> list[Shift]:
+        return [self.to_model(row) for row in self.repos.shifts.assignments_for(employee_id)]
 
     def list_shifts(self) -> list[Shift]:
         return [self.to_model(row) for row in self.repos.shifts.list_all()]
@@ -156,7 +194,10 @@ class ShiftService:
     def member_count(self, shift_id: int) -> int:
         return self.repos.shifts.count_members(shift_id)
 
-    def assignments_map(self) -> dict[int, int]:
+    def assigned_employee_count(self) -> int:
+        return self.repos.shifts.count_assigned_employees()
+
+    def assignments_map(self) -> dict[int, list[int]]:
         return self.repos.shifts.assignments_map()
 
     # -- helpers -------------------------------------------------------------
@@ -171,11 +212,18 @@ class ShiftService:
         day_list = parse_days(validate_shift_days(days))
         return shift_name, start, end, day_list
 
-    def _assignment_label(self, shift_id: int | None) -> str:
-        if shift_id is None:
+    def _assignment_label(self, shift_ids: int | list[int] | None) -> str:
+        if shift_ids is None:
             return "Organisation shift"
-        row = self.repos.shifts.get(shift_id)
-        return row["name"] if row else "(deleted shift)"
+        if isinstance(shift_ids, int):
+            shift_ids = [shift_ids]
+        if not shift_ids:
+            return "Organisation shift"
+        names: list[str] = []
+        for shift_id in shift_ids:
+            row = self.repos.shifts.get(shift_id)
+            names.append(row["name"] if row else "(deleted shift)")
+        return ", ".join(sorted(names, key=str.casefold))
 
     @staticmethod
     def _value(name: str, start: str, end: str, days: list[int]) -> str:

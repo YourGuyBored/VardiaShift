@@ -267,11 +267,9 @@ class ShiftsPage(QWidget):
         self._edit_button.setEnabled(bool(shifts))
         self._delete_button.setEnabled(bool(shifts))
         total = len(shifts)
-        assigned = sum(
-            self.context.shifts.member_count(shift.shift_id) for shift in shifts
-        )
+        assigned = self.context.shifts.assigned_employee_count()
         self._subtitle.setText(
-            f"{total} shift(s)  •  {assigned} employee(s) on a named shift"
+            f"{total} shift(s)  •  {assigned} employee(s) on named shifts"
         )
 
     # -- actions -------------------------------------------------------------

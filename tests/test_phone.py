@@ -189,8 +189,8 @@ def test_time_out_page_shows_hours_and_weekly_progress(running, frozen):
     assert "This week" in body
 
 
-def test_second_time_in_same_day_is_refused(running, frozen):
-    """One session per day: a completed day cannot be reopened by phone."""
+def test_second_time_in_same_day_starts_a_split_session(running, frozen):
+    """A completed block can be followed by another block on the same day."""
     server, employee = running
     context = running[0]._context
     context.attendance.time_in(employee, frozen.at(9, 0))
@@ -199,8 +199,14 @@ def test_second_time_in_same_day_is_refused(running, frozen):
 
     code, body = post(url, nonce_from(get(url)[1], "time_in"), "time_in")
     assert code == 200
-    assert "Already Timed Out" in body
-    assert "Nothing was recorded twice" in body
+    assert "TIME-IN RECORDED" in body
+
+    sessions = context.repositories.attendance.list_for_range(
+        "2000-01-01", "2099-12-31"
+    )
+    assert len(sessions) == 2
+    assert sessions[0].duration_minutes == 30
+    assert sessions[1].time_out is None
 
 
 def test_unknown_token_gets_generic_404(running):
