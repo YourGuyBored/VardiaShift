@@ -165,3 +165,51 @@ def test_non_installable_build_opens_the_release_page(
 
     assert opened == ["https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.9.0"]
     page.deleteLater()
+
+
+def test_startup_check_is_skipped_when_the_setting_is_off(
+    context, qt_app, session, monkeypatch
+):
+    import app.ui.main_window as main_window_module
+    from app.ui.main_window import MainWindow
+
+    monkeypatch.setattr(main_window_module, "is_frozen", lambda: True)
+    context.settings.set("update_check_on_start", False, "admin")
+    window = MainWindow(context)
+    started = []
+    monkeypatch.setattr(window, "_start_update_check", lambda: started.append(True))
+    window.start_startup_update_check()
+    assert started == []
+    window.close()
+    window.deleteLater()
+
+
+def test_startup_prompt_opens_the_updates_tab(
+    context, qt_app, session, monkeypatch
+):
+    from app.main import build_pages
+    from app.models.settings import GROUP_UPDATES, GROUPS
+    from app.ui.main_window import MainWindow
+
+    window = MainWindow(context)
+    build_pages(window, context)
+    monkeypatch.setattr(window, "_prompt_for_update", lambda info: True)
+    window._on_startup_update_found(_info())
+    assert window._current_key == "settings"
+    page = window.pages["settings"]
+    assert page._tabs.currentIndex() == GROUPS.index(GROUP_UPDATES)
+    window.close()
+    window.deleteLater()
+
+
+def test_application_runs_the_startup_check_once(context, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.main import Application
+
+    app = Application(context)
+    calls = []
+    app.window = SimpleNamespace(start_startup_update_check=lambda: calls.append(True))
+    app._start_startup_update_check()
+    app._start_startup_update_check()
+    assert calls == [True]

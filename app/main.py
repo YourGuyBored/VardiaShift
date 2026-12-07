@@ -183,6 +183,8 @@ class Application:
         self._setup = None
         self._pending_notice = ""
         self._kiosk = None
+        self._startup_update_check_started = False
+        self._shutting_down = False
 
     # -- Qt ------------------------------------------------------------------
     def create_qt_app(self):
@@ -444,6 +446,14 @@ class Application:
         self.window.activateWindow()
         if welcome:
             self._show_welcome()
+        self._start_startup_update_check()
+
+    def _start_startup_update_check(self) -> None:
+        if self._startup_update_check_started:
+            return
+        self._startup_update_check_started = True
+        if self.window is not None:
+            self.window.start_startup_update_check()
 
     def _show_welcome(self) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -470,6 +480,9 @@ class Application:
     def shutdown(self) -> None:
         # The one place that stops everything: the kiosk and the phone run
         # without an admin session, so only a real quit may end them.
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         try:
             self.close_kiosk()
         except Exception:
