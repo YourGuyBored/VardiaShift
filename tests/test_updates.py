@@ -1,0 +1,199 @@
+"""GitHub release checks, verified downloads, and installer launch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from urllib.error import URLError
+
+import pytest
+
+from app.services.update_service import (
+    LATEST_RELEASE_URL,
+    WINDOWS_CHECKSUM,
+    WINDOWS_INSTALLER,
+    UpdateCancelled,
+    UpdateError,
+    UpdateService,
+    is_newer,
+    parse_version,
+)
+from app.utils.paths import AppPaths
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, url: str = "https://example.test/file", chunk_size=None):
+        self._body = body
+        self._pos = 0
+        self._url = url
+        self._chunk_size = chunk_size
+        self.headers = {"Content-Length": str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, amount=-1):
+        if self._chunk_size is not None:
+            amount = self._chunk_size
+        if amount is None or amount < 0:
+            amount = len(self._body) - self._pos
+        chunk = self._body[self._pos:self._pos + amount]
+        self._pos += len(chunk)
+        return chunk
+
+    def geturl(self):
+        return self._url
+
+
+def _opener(*responses):
+    queue = list(responses)
+
+    def open_request(request, timeout=20):
+        assert request.full_url.startswith("https://")
+        return queue.pop(0)
+
+    return open_request
+
+
+def _release_payload(
+    version="1.8.0",
+    *,
+    draft=False,
+    prerelease=False,
+    assets=None,
+    page_url="https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.8.0",
+):
+    if assets is None:
+        assets = [
+            {
+                "name": WINDOWS_INSTALLER,
+                "browser_download_url": f"https://github.com/example/{WINDOWS_INSTALLER}",
+                "size": 1234,
+            },
+            {
+                "name": WINDOWS_CHECKSUM,
+                "browser_download_url": f"https://github.com/example/{WINDOWS_CHECKSUM}",
+                "size": 90,
+            },
+        ]
+    return {
+        "tag_name": f"v{version}",
+        "name": f"VardiaShift {version}",
+        "body": "Split shifts and update support.",
+        "html_url": page_url,
+        "published_at": "2026-12-07T10:00:00Z",
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": assets,
+    }
+
+
+def _metadata_opener(payload):
+    return _opener(
+        FakeResponse(json.dumps(payload).encode("utf-8"), LATEST_RELEASE_URL)
+    )
+
+
+# -- metadata ---------------------------------------------------------------
+def test_version_parser_accepts_optional_prefix_and_missing_parts():
+    assert parse_version("v1.8.0") == (1, 8, 0)
+    assert parse_version("1.8") == (1, 8)
+    assert parse_version("1.8.0.1") == (1, 8, 0, 1)
+    assert parse_version("v1.8.0-beta") is None
+    assert parse_version("release-1.8") is None
+
+
+def test_newer_version_comparison_pads_missing_parts():
+    assert is_newer("v1.8.0", "1.7.0") is True
+    assert is_newer("1.7", "1.7.0") is False
+    assert is_newer("1.7.1", "1.7") is True
+    assert is_newer("1.6.9", "1.7.0") is False
+
+
+def test_latest_update_selects_exact_windows_assets(tmp_path):
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(),
+        current_version="1.7.0",
+        opener=_metadata_opener(_release_payload()),
+    )
+
+    update = service.latest_update()
+
+    assert update is not None
+    assert update.version == "1.8.0"
+    assert update.tag_name == "v1.8.0"
+    assert update.notes == "Split shifts and update support."
+    assert update.installer is not None
+    assert update.installer.name == WINDOWS_INSTALLER
+    assert update.checksum is not None
+    assert update.checksum.name == WINDOWS_CHECKSUM
+
+
+def test_same_or_older_release_returns_none(tmp_path):
+    for version in ("1.7.0", "1.6.9"):
+        service = UpdateService(
+            AppPaths(tmp_path).ensure(),
+            current_version="1.7.0",
+            opener=_metadata_opener(_release_payload(version)),
+        )
+        assert service.latest_update() is None
+
+
+def test_draft_or_prerelease_is_ignored(tmp_path):
+    for flag in ("draft", "prerelease"):
+        service = UpdateService(
+            AppPaths(tmp_path).ensure(),
+            current_version="1.7.0",
+            opener=_metadata_opener(_release_payload(**{flag: True})),
+        )
+        assert service.latest_update() is None
+
+
+def test_malformed_tag_is_a_clear_error(tmp_path):
+    payload = _release_payload()
+    payload["tag_name"] = "nightly"
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(), current_version="1.7.0",
+        opener=_metadata_opener(payload),
+    )
+    with pytest.raises(UpdateError, match="release version"):
+        service.latest_update()
+
+
+def test_missing_windows_installer_is_reported(tmp_path):
+    payload = _release_payload(assets=[])
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(), current_version="1.7.0",
+        opener=_metadata_opener(payload),
+    )
+    update = service.latest_update()
+    assert update is not None
+    assert update.installer is None
+    assert update.checksum is None
+
+
+def test_non_https_asset_url_is_rejected(tmp_path):
+    payload = _release_payload()
+    payload["assets"][0]["browser_download_url"] = "http://example.test/setup.exe"
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(), current_version="1.7.0",
+        opener=_metadata_opener(payload),
+    )
+    with pytest.raises(UpdateError, match="HTTPS"):
+        service.latest_update()
+
+
+def test_network_failure_has_a_friendly_message(tmp_path):
+    def failing_opener(request, timeout=20):
+        raise URLError("offline")
+
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(), current_version="1.7.0",
+        opener=failing_opener,
+    )
+    with pytest.raises(UpdateError, match="Could not reach GitHub"):
+        service.latest_update()
