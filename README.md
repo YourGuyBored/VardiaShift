@@ -95,6 +95,26 @@ removing it never touches your attendance data.
 > business address. Choose **More info → Run anyway**. The app is open source
 > and you can read every line of it in this repository.
 
+### Updating VardiaShift
+
+Version `1.8.0` is the first release with the in-app updater, so install this
+one manually from the releases page. After that, Windows can update from
+inside the app:
+
+1. Open **Settings > Updates**.
+2. Choose **Check for updates**.
+3. When a newer release appears, choose **Download and install**.
+
+VardiaShift checks the official GitHub release, downloads the exact Windows
+installer asset, verifies its SHA-256 checksum, and saves a database backup
+before it opens the normal installer. The installer closes VardiaShift,
+replaces the application files, and starts the app again. Attendance data
+stays in the data folder and is not touched by an update.
+
+Automatic checks run once after sign-in and can be turned off on the same tab.
+Linux builds can check for updates and open the release page, but they do not
+replace the app automatically. The app remains fully usable offline.
+
 ### Portable builds (no installer)
 
 On the same releases page you will also find:

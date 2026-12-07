@@ -3,6 +3,22 @@
 All notable changes to VardiaShift are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.8.0] - 2026-12-07
+
+### Added
+
+* In-app update checks against GitHub Releases.
+* Settings > Updates with release notes, download progress, and an install action.
+* Windows installer download with SHA-256 verification.
+* A database backup before the installer starts.
+* Release workflow checksum assets.
+
+### Notes
+
+* `1.8.0` is the first release with the updater and must be installed manually once.
+* Linux builds can check for updates and open the release page but do not install automatically.
+* The app remains fully usable offline.
+
 ## [1.7.0] - 2026-12-07
 
 ### Added
