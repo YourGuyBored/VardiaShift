@@ -6,7 +6,8 @@ import ipaddress
 from datetime import timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QTimer
+from PySide6.QtCore import QDate, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -24,6 +25,8 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -33,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.constants import WEEKLY_GOAL_PRESETS
+from app.constants import APP_NAME, WEEKLY_GOAL_PRESETS
 from app.models.settings import (
     GROUP_ADVANCED,
     GROUP_APPEARANCE,
@@ -43,11 +46,18 @@ from app.models.settings import (
     GROUP_PHONE,
     GROUP_SECURITY,
     GROUP_SHEETS,
+    GROUP_UPDATES,
     GROUP_WORK,
     GROUPS,
 )
 from app.services.backup_service import BackupError
+from app.services.update_service import (
+    RELEASES_PAGE_URL,
+    UpdateError,
+    UpdateInfo,
+)
 from app.ui import theme
+from app.ui.update_worker import UpdateCheckWorker, UpdateDownloadWorker
 from app.ui.widgets import Card, GhostButton, PrimaryButton, Select, elide_headers
 from app.utils.appearance import ACCENTS, ACCENT_NAMES, DEFAULT_ACCENT
 
@@ -132,6 +142,10 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self.context = context
         self._editors: dict[str, QWidget] = {}
+        self._available_update: UpdateInfo | None = None
+        self._downloaded_installer: Path | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._download_worker: UpdateDownloadWorker | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(26, 22, 26, 22)
@@ -423,6 +437,9 @@ class SettingsPage(QWidget):
             )
 
     def _build_group(self, group: str) -> QWidget:
+        if group == GROUP_UPDATES:
+            return self._build_updates_tab()
+
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -992,6 +1009,300 @@ class SettingsPage(QWidget):
             return widget.currentData()
         return widget.text()
 
+    # -- updates tab ---------------------------------------------------------
+    def _build_updates_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        about = Card(
+            f"{APP_NAME} updates",
+            "Checks the official GitHub releases. Updates are optional and the "
+            "app keeps working offline.",
+        )
+        self._update_current_label = QLabel(
+            f"Installed version: v{self.context.version}"
+        )
+        self._update_current_label.setProperty("role", "mono")
+        about.add(self._update_current_label)
+
+        data_folder = QLabel(f"Data folder: {self.context.paths.root}")
+        data_folder.setObjectName("CardHint")
+        data_folder.setWordWrap(True)
+        data_folder.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        about.add(data_folder)
+
+        self._update_auto_check = QCheckBox(
+            "Check for updates when VardiaShift starts"
+        )
+        self._update_auto_check.setChecked(
+            bool(self.context.settings.settings.update_check_on_start)
+        )
+        self._update_auto_check.setMaximumWidth(FIELD_WIDTH)
+        self._editors["update_check_on_start"] = self._update_auto_check
+        about.add(self._update_auto_check)
+        layout.addWidget(about)
+
+        status = Card("Status", "")
+        self._update_status_label = QLabel("Not checked yet.")
+        self._update_status_label.setWordWrap(True)
+        status.add(self._update_status_label)
+
+        self._update_latest_label = QLabel("Latest version: not checked.")
+        self._update_latest_label.setObjectName("CardHint")
+        self._update_latest_label.setWordWrap(True)
+        status.add(self._update_latest_label)
+
+        self._update_progress = QProgressBar()
+        self._update_progress.setRange(0, 100)
+        self._update_progress.setValue(0)
+        self._update_progress.hide()
+        status.add(self._update_progress)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self._update_check_button = PrimaryButton(
+            "Check for updates", self.check_for_updates
+        )
+        actions.addWidget(self._update_check_button)
+
+        self._update_install_button = PrimaryButton(
+            "Download and install", self.download_and_install
+        )
+        actions.addWidget(self._update_install_button)
+
+        self._update_release_button = QPushButton("Open release page")
+        self._update_release_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_release_button.clicked.connect(self._open_release_page)
+        actions.addWidget(self._update_release_button)
+        actions.addStretch(1)
+        status.add_layout(actions)
+        layout.addWidget(status)
+
+        notes_card = Card(
+            "Release notes",
+            "Shown as plain text from the GitHub release description.",
+        )
+        self._update_notes = QPlainTextEdit()
+        self._update_notes.setReadOnly(True)
+        self._update_notes.setMinimumHeight(140)
+        self._update_notes.setPlainText("No release notes yet.")
+        notes_card.add(self._update_notes, 1)
+        layout.addWidget(notes_card, 1)
+
+        self._render_update_state()
+        return page
+
+    def show_update(self, info) -> None:
+        """Render a release found by the startup check or a manual check."""
+        self._available_update = info
+        self._tabs.setCurrentIndex(GROUPS.index(GROUP_UPDATES))
+        if info is None:
+            self._update_status_label.setText("VardiaShift is up to date.")
+            self._update_latest_label.setText("Latest version: not checked.")
+            self._update_notes.setPlainText("No release notes yet.")
+        else:
+            self._update_status_label.setText(
+                f"Version {info.version} is available."
+            )
+            published = info.published_at[:10]
+            suffix = f" - published {published}" if published else ""
+            self._update_latest_label.setText(
+                f"Latest version: {info.version}{suffix}"
+            )
+            self._update_notes.setPlainText(
+                info.notes or "No release notes were provided."
+            )
+        self._render_update_state()
+
+    def check_for_updates(self) -> None:
+        if (
+            self._update_check_worker is not None
+            and self._update_check_worker.isRunning()
+        ):
+            return
+        self._update_status_label.setText("Checking GitHub...")
+        self._update_check_button.setEnabled(False)
+        worker = UpdateCheckWorker(
+            self.context.updates, QApplication.instance()
+        )
+        self._update_check_worker = worker
+        worker.found.connect(self._on_check_found)
+        worker.failed.connect(self._on_check_failed)
+        worker.finished.connect(self._on_check_finished)
+        worker.start()
+
+    def _on_check_found(self, info) -> None:
+        self._available_update = info
+        if info is None:
+            self._update_status_label.setText("VardiaShift is up to date.")
+            self._update_latest_label.setText(
+                "Latest version: none newer than this build."
+            )
+            self._update_notes.setPlainText("No release notes yet.")
+        else:
+            self._update_status_label.setText(
+                f"Version {info.version} is available."
+            )
+            published = info.published_at[:10]
+            suffix = f" - published {published}" if published else ""
+            self._update_latest_label.setText(
+                f"Latest version: {info.version}{suffix}"
+            )
+            self._update_notes.setPlainText(
+                info.notes or "No release notes were provided."
+            )
+        self._render_update_state()
+
+    def _on_check_failed(self, message: str) -> None:
+        self._available_update = None
+        self._update_status_label.setText(message)
+        self._render_update_state()
+
+    def _on_check_finished(self) -> None:
+        self._update_check_button.setEnabled(True)
+        worker, self._update_check_worker = self._update_check_worker, None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _render_update_state(self) -> None:
+        installable = self.context.updates.supports_install()
+        info = self._available_update
+
+        if self._downloaded_installer is not None:
+            self._update_install_button.setText("Install update")
+            self._update_install_button.setEnabled(True)
+        elif info is not None:
+            self._update_install_button.setText("Download and install")
+            self._update_install_button.setEnabled(
+                info.installer is not None and info.checksum is not None
+            )
+        else:
+            self._update_install_button.setText("Download and install")
+            self._update_install_button.setEnabled(False)
+
+        self._update_install_button.setVisible(installable)
+        self._update_release_button.setVisible(info is not None or not installable)
+        self._update_release_button.setEnabled(info is not None)
+
+    def download_and_install(self) -> None:
+        if self._downloaded_installer is not None:
+            self._install_downloaded()
+            return
+        if not self.context.updates.supports_install():
+            self._open_release_page()
+            return
+
+        info = self._available_update
+        if info is None:
+            return
+        if info.installer is None or info.checksum is None:
+            self._update_status_label.setText(
+                "This release cannot be installed automatically. "
+                "Open the release page instead."
+            )
+            self._render_update_state()
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+
+        self._update_status_label.setText("Downloading update...")
+        self._update_progress.setRange(0, 0)
+        self._update_progress.show()
+        self._update_install_button.setEnabled(False)
+        worker = UpdateDownloadWorker(
+            self.context.updates, info, QApplication.instance()
+        )
+        self._download_worker = worker
+        worker.progress.connect(self._on_download_progress)
+        worker.downloaded.connect(self._on_downloaded)
+        worker.failed.connect(self._on_download_failed)
+        worker.cancelled.connect(self._on_download_cancelled)
+        worker.finished.connect(self._on_download_finished)
+        worker.start()
+
+    def _on_download_progress(self, done: int, total: int) -> None:
+        if total <= 0:
+            self._update_progress.setRange(0, 0)
+            return
+        self._update_progress.setRange(0, total)
+        self._update_progress.setValue(done)
+
+    def _on_downloaded(self, path: str) -> None:
+        self._downloaded_installer = Path(path)
+        self._update_status_label.setText("Downloaded. Ready to install.")
+        self._update_progress.setRange(0, 100)
+        self._update_progress.setValue(100)
+        self._render_update_state()
+
+    def _on_download_failed(self, message: str) -> None:
+        self._update_status_label.setText(message)
+        self._update_progress.hide()
+        self._render_update_state()
+
+    def _on_download_cancelled(self) -> None:
+        self._update_status_label.setText("Download canceled.")
+        self._update_progress.hide()
+        self._render_update_state()
+
+    def _on_download_finished(self) -> None:
+        self._update_progress.hide()
+        worker, self._download_worker = self._download_worker, None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _install_downloaded(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Install update",
+            "VardiaShift will close and the installer will open.\n\n"
+            "A database backup is created first. Attendance data stays in "
+            "the data folder.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        window = self.window()
+        request = getattr(window, "request_update_install", None)
+        if request is None:
+            QMessageBox.warning(
+                self, "Install update", "The installer could not be opened."
+            )
+            return
+        request(str(self._downloaded_installer))
+
+    def _open_release_page(self) -> None:
+        url = (
+            self._available_update.page_url
+            if self._available_update is not None
+            else RELEASES_PAGE_URL
+        )
+        QDesktopServices.openUrl(QUrl(url))
+
+    def stop_update_workers(self) -> None:
+        for attribute in ("_download_worker", "_update_check_worker"):
+            worker = getattr(self, attribute, None)
+            if worker is None:
+                continue
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                cancel()
+            if worker.isRunning():
+                worker.wait(5000)
+            if worker.isRunning():
+                try:
+                    worker.disconnect(self)
+                except (TypeError, RuntimeError):
+                    pass
+                worker.finished.connect(worker.deleteLater)
+            else:
+                worker.deleteLater()
+            setattr(self, attribute, None)
+
     # -- backup tab ----------------------------------------------------------
     def _build_backup_tab(self) -> QWidget:
         page = QWidget()
@@ -1223,6 +1534,7 @@ class SettingsPage(QWidget):
 
     def _rebuild_tabs(self) -> None:
         """Recreate every settings tab from the persisted values."""
+        self.stop_update_workers()
         current = self._tabs.currentIndex()
         while self._tabs.count():
             widget = self._tabs.widget(0)

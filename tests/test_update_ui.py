@@ -99,3 +99,69 @@ def test_download_worker_reports_cancellation(qt_app):
     qt_app.processEvents()
     assert cancelled == [True]
     worker.deleteLater()
+
+
+def _info(version="1.9.0", page_url="https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.9.0"):
+    return UpdateInfo(
+        version=version, tag_name=f"v{version}", title=f"VardiaShift {version}",
+        notes="Split shifts and a smoother camera.",
+        page_url=page_url, published_at="2026-12-07T10:00:00Z",
+        installer=None, checksum=None,
+    )
+
+
+class FakeInstallService:
+    current_version = "1.7.0"
+
+    def __init__(self, update):
+        self.update = update
+
+    def latest_update(self):
+        return self.update
+
+    def supports_install(self):
+        return False
+
+
+def test_updates_tab_shows_installed_version_and_setting(context, qt_app):
+    from app.models.settings import GROUP_UPDATES
+    from app.ui.settings import FIELD_WIDTH, SettingsPage, tab_label
+
+    page = SettingsPage(context)
+    labels = [page._tabs.tabText(i) for i in range(page._tabs.count())]
+    assert tab_label(GROUP_UPDATES) in labels
+    assert context.version in page._update_current_label.text()
+    assert page._editors["update_check_on_start"].isChecked() is True
+    assert page._editors["update_check_on_start"].maximumWidth() == FIELD_WIDTH
+    page.deleteLater()
+
+
+def test_show_update_renders_notes_and_selects_tab(context, qt_app):
+    from app.models.settings import GROUP_UPDATES, GROUPS
+    from app.ui.settings import SettingsPage
+
+    page = SettingsPage(context)
+    page.show_update(_info())
+    assert page._tabs.currentIndex() == GROUPS.index(GROUP_UPDATES)
+    assert "1.9.0" in page._update_status_label.text()
+    assert "Split shifts" in page._update_notes.toPlainText()
+    page.deleteLater()
+
+
+def test_non_installable_build_opens_the_release_page(
+    context, qt_app, monkeypatch
+):
+    from PySide6.QtGui import QDesktopServices
+
+    from app.ui.settings import SettingsPage
+
+    context.updates = FakeInstallService(_info())
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+
+    page = SettingsPage(context)
+    page.show_update(_info())
+    page._update_release_button.click()
+
+    assert opened == ["https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.9.0"]
+    page.deleteLater()
