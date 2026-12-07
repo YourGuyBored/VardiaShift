@@ -156,6 +156,12 @@ class KioskCameraPreview(QWidget):
         super().__init__(parent)
         self._image: QImage | None = None
         self._placeholder = placeholder or "Camera preview appears here"
+        # The scaled frame rect and the guide only change when the image or
+        # the widget size changes, not on every repaint. Pens stay local:
+        # caching a QPen here caused a teardown crash in PySide6.
+        self._paint_key: tuple[int, int, int, int] | None = None
+        self._target = QRect()
+        self._guide = QRect()
         self.setMinimumHeight(PREVIEW_MIN_HEIGHT)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -169,6 +175,7 @@ class KioskCameraPreview(QWidget):
 
     def clear(self, placeholder: str | None = None) -> None:
         self._image = None
+        self._paint_key = None
         if placeholder is not None:
             self._placeholder = placeholder
         self.update()
@@ -204,15 +211,10 @@ class KioskCameraPreview(QWidget):
         # Keep the whole frame, never crop it: the employee needs to see
         # whether the paper is fully inside the camera, not a flattering
         # centre cut.
-        scaled = image.size()
-        scaled.scale(well.size(), Qt.AspectRatioMode.KeepAspectRatio)
-        target = QRect(0, 0, scaled.width(), scaled.height())
-        target.moveCenter(well.center())
+        target = self._target_for(image, well)
+        guide = self._guide_for(target)
         painter.drawImage(target, image)
 
-        side = max(48, int(min(target.width(), target.height()) * 0.62))
-        guide = QRect(0, 0, side, side)
-        guide.moveCenter(target.center())
         painter.setBrush(Qt.BrushStyle.NoBrush)
         # A pale halo keeps the guide readable over a dark desk, while the
         # brand-coloured line stays visible on a white sheet of paper.
@@ -224,6 +226,29 @@ class KioskCameraPreview(QWidget):
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.drawRoundedRect(guide, 12, 12)
+
+    def _target_for(self, image: QImage, well: QRect) -> QRect:
+        # A new QImage copy arrives for every preview frame, so cacheKey()
+        # changes even when the frame size and widget size do not. The target
+        # geometry only depends on those two sizes.
+        key = (image.width(), image.height(), well.width(), well.height())
+        if key != self._paint_key:
+            scaled = image.size()
+            scaled.scale(well.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(0, 0, scaled.width(), scaled.height())
+            target.moveCenter(well.center())
+            self._target = target
+            self._guide = QRect()
+            self._paint_key = key
+        return self._target
+
+    def _guide_for(self, target: QRect) -> QRect:
+        if self._guide.isNull():
+            side = max(48, int(min(target.width(), target.height()) * 0.62))
+            guide = QRect(0, 0, side, side)
+            guide.moveCenter(target.center())
+            self._guide = guide
+        return self._guide
 
 
 class KioskWindow(QMainWindow):
@@ -1020,6 +1045,11 @@ class KioskWindow(QMainWindow):
                 self._camera.stop()
             except Exception:
                 pass
+        # Drop the last delivered frames before the window is collected. They
+        # are QImage wrappers, and leaving them for shutdown GC is the kind of
+        # PySide6 teardown crash the test suite already guards against.
+        self._preview.clear()
+        self._last_frame = None
         try:
             self._reset_timer.stop()
         except Exception:

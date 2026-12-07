@@ -45,7 +45,12 @@ except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
 
 MAX_PAYLOAD_CHARS = 256
-INTERVAL_MS = 120
+
+#: Reading a frame and copying it into a QImage is cheap. OpenCV's QR
+#: detector is not. Refreshing the preview faster than the detector runs
+#: keeps the live view smooth while the scan itself stays just as responsive.
+PREVIEW_INTERVAL_MS = 80
+DETECT_INTERVAL_S = 0.16
 
 #: A USB webcam is rarely guaranteed to be device 0. A built-in camera, a
 #: previously unplugged device or a busy handle all shift the numbering, so
@@ -295,6 +300,9 @@ class CameraScanner(QObject):
         #: seen. Used to keep one held QR from firing the kiosk repeatedly.
         self._last_payload: str | None = None
         self._payload_seen_at = 0.0
+        #: When the detector last ran, so preview frames can arrive more often
+        #: than QR decodes.
+        self._last_detect_at = 0.0
 
     @property
     def available(self) -> bool:
@@ -347,6 +355,7 @@ class CameraScanner(QObject):
                     self._error_reported = False
                     self._last_payload = None
                     self._payload_seen_at = 0.0
+                    self._last_detect_at = 0.0
                     self._stop_event.clear()
                     self._reader = threading.Thread(
                         target=self._read_loop,
@@ -386,6 +395,7 @@ class CameraScanner(QObject):
         self._failures = 0
         self._last_payload = None
         self._payload_seen_at = 0.0
+        self._last_detect_at = 0.0
         if capture is not None:
             _release(capture)
 
@@ -405,12 +415,16 @@ class CameraScanner(QObject):
         when a camera was unplugged mid-frame.
         """
         while not self._stop_event.is_set():
-            self._grab()
+            now = time.monotonic()
+            detect = now - self._last_detect_at >= DETECT_INTERVAL_S
+            if detect:
+                self._last_detect_at = now
+            self._grab(detect=detect)
             if self._stop_event.is_set():
                 break
-            self._stop_event.wait(max(0.0, INTERVAL_MS / 1000.0))
+            self._stop_event.wait(max(0.0, PREVIEW_INTERVAL_MS / 1000.0))
 
-    def _grab(self) -> None:
+    def _grab(self, detect: bool = True) -> None:
         capture = self._capture
         if capture is None:
             return
@@ -434,11 +448,17 @@ class CameraScanner(QObject):
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             image = QImage(rgb.data, width, height, 3 * width, QImage.Format.Format_RGB888)
             self.frame_ready.emit(image.copy())
-            payload, points, _ = detector.detectAndDecode(frame)
         except Exception as exc:
             self._note_failure(f"The camera feed could not be read ({exc}).")
             return
         self._failures = 0
+        if not detect:
+            return
+        try:
+            payload, points, _ = detector.detectAndDecode(frame)
+        except Exception as exc:
+            self._note_failure(f"The camera feed could not be read ({exc}).")
+            return
         self._emit_payload_once(payload)
 
     def _emit_payload_once(self, payload: str | None) -> None:

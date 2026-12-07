@@ -3,6 +3,27 @@
 All notable changes to VardiaShift are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.1] - 2026-11-14
+
+### Changed
+
+* **Smoother camera preview**: preview frames are produced about every 80 ms
+  while QR decoding runs about every 160 ms, so the live view stays smooth
+  without making the scanner busier. The preview also keeps its scaled
+  rectangle between paints instead of recalculating the same geometry on
+  every frame. Files: `app/qr/scanner.py`, `app/ui/attendance_kiosk.py`,
+  `tests/test_camera.py`, `CHANGELOG.md`.
+
+### Fixed
+
+* **Department names in the dashboard**: the "By department" view drew each
+  name into the width of its bar, which clipped names and left the first and
+  last labels sliced by the card edge. It now uses a horizontal bar chart
+  with a dedicated name column and a value on the right. The employee table
+  also gives the department and employee columns more room, with tooltips for
+  long values. Files: `app/ui/dashboard.py`, `app/ui/widgets.py`,
+  `tests/test_dashboard_chart.py`, `CHANGELOG.md`.
+
 ## [1.6.0] - 2026-11-04
 
 ### Added

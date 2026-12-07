@@ -21,17 +21,17 @@ from app.models.attendance import ATTENDANCE_MISSING, ATTENDANCE_OPEN
 from app.services import sample_data
 from app.ui import theme
 from app.ui.widgets import (
-    Select,
     BarChart,
     Card,
+    DepartmentChart,
     EmptyState,
     PrimaryButton,
-    badge_cell,
-    badge_column_width,
-    Select,
     ProgressBarRow,
+    Select,
     StatTile,
     StatusBadge,
+    badge_cell,
+    badge_column_width,
     clear_table_widgets,
     elide_headers,
 )
@@ -94,6 +94,12 @@ class DashboardPage(QWidget):
 
         self._chart = BarChart()
         self._trend_card.add(self._chart)
+        # Department names need a label column, not a label squeezed under a
+        # bar. The two charts share the card and the switcher decides which
+        # one is visible.
+        self._dept_chart = DepartmentChart()
+        self._dept_chart.hide()
+        self._trend_card.add(self._dept_chart)
         self._chart_legend = QLabel("")
         self._chart_legend.setObjectName("CardHint")
         self._trend_card.add(self._chart_legend)
@@ -220,8 +226,19 @@ class DashboardPage(QWidget):
         # one field that varies in length gets the slack.
         header.setSectionResizeMode(COLUMNS.index("Employee"), QHeaderView.ResizeMode.Stretch)
         for column, name in enumerate(COLUMNS):
-            if name in ("Time In", "Time Out", "Today", "This Week", "Goal"):
+            if name in ("Source", "Time In", "Time Out", "Today", "This Week", "Goal"):
                 header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        # An ID is short and predictable. Capping that column and the schedule
+        # verdict leaves room for the two fields people actually read: the
+        # employee name and the department.
+        header.setSectionResizeMode(
+            COLUMNS.index("Employee ID"), QHeaderView.ResizeMode.Interactive
+        )
+        self._table.setColumnWidth(COLUMNS.index("Employee ID"), 100)
+        header.setSectionResizeMode(
+            COLUMNS.index("Department"), QHeaderView.ResizeMode.Interactive
+        )
+        self._table.setColumnWidth(COLUMNS.index("Department"), 180)
         header.setSectionResizeMode(
             COLUMNS.index("Status"), QHeaderView.ResizeMode.Fixed
         )
@@ -231,7 +248,7 @@ class DashboardPage(QWidget):
         header.setSectionResizeMode(
             COLUMNS.index("Schedule"), QHeaderView.ResizeMode.Fixed
         )
-        self._table.setColumnWidth(COLUMNS.index("Schedule"), 118)
+        self._table.setColumnWidth(COLUMNS.index("Schedule"), 100)
         # Sized to the longest status pill, so the column neither shifts nor
         # clips as the day's attendance changes.
         self._table.setColumnWidth(
@@ -328,10 +345,15 @@ class DashboardPage(QWidget):
 
     def _update_chart(self, summary) -> None:
         view = self._chart_view.currentData()
+        if view == "department":
+            self._chart.hide()
+            self._dept_chart.show()
+            self._show_department_chart(summary)
+            return
+        self._dept_chart.hide()
+        self._chart.show()
         if view == "late":
             self._show_late_chart()
-        elif view == "department":
-            self._show_department_chart(summary)
         else:
             self._show_hours_chart()
 
@@ -395,21 +417,20 @@ class DashboardPage(QWidget):
             name = (row.employee.department or "").strip() or "No department"
             totals[name] = totals.get(name, 0.0) + row.week_minutes / 60.0
         ranked = sorted(totals.items(), key=lambda entry: entry[1], reverse=True)
-        # The plot cannot read ten skinny bars; smaller departments share one.
+        # The chart cannot read ten rows; smaller departments share one.
         if len(ranked) > 6:
             ranked = ranked[:5] + [("Other", sum(v for _, v in ranked[5:]))]
-        labels = [
-            name if len(name) <= 8 else name[:7] + "…"
-            for name, _ in ranked
+        rows = [
+            (name, round(value, 2), clock.format_duration(int(value * 60)))
+            for name, value in ranked
         ]
-        values = [round(value, 2) for _, value in ranked]
         self._chart_title.setText(CHART_VIEWS[2][2])
         self._chart_hint.setText(
             "Each bar is one department's recorded hours for the current "
             "work week. Employees without a department share the last bar."
         )
-        self._chart.set_data(values, labels, 0.0)
-        total = sum(values)
+        self._dept_chart.set_data(rows)
+        total = sum(value for _name, value, _text in rows)
         self._chart_legend.setText(
             f"{clock.format_duration(int(total * 60))} across the week  •  "
             f"{len(totals)} department(s)"
@@ -474,6 +495,11 @@ class DashboardPage(QWidget):
                 item = QTableWidgetItem(value)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, employee.employee_id)
+                if column in (0, 2) and value and value != "-":
+                    # The table is wide enough for the common names, but a
+                    # long department still elides. The tooltip keeps the
+                    # full value available without forcing a horizontal scroll.
+                    item.setToolTip(value)
                 self._table.setItem(index, column, item)
 
             badge = StatusBadge(row.status)

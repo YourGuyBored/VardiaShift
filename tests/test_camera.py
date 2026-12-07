@@ -359,6 +359,43 @@ def test_explicit_index_is_honoured(fake_cv2):
         scanner.stop()
 
 
+# -- preview and decode cadence ---------------------------------------------
+def test_preview_frames_can_skip_the_detector(fake_cv2, qt_app):
+    """The live view refreshes more often than OpenCV runs the QR decode."""
+    from app.qr.scanner import CameraScanner
+
+    payload = "SHIFTORA1|E|" + "a" * 24
+
+    class CountingDetector:
+        def __init__(self):
+            self.calls = 0
+
+        def detectAndDecode(self, frame):
+            self.calls += 1
+            return payload, None, None
+
+    scanner = CameraScanner()
+    frames: list[object] = []
+    seen: list[str] = []
+    scanner.frame_ready.connect(frames.append)
+    scanner.decoded.connect(seen.append)
+    scanner._capture = FrameCapture()
+    scanner._detector = CountingDetector()
+    scanner._stop_event.clear()
+    try:
+        scanner._grab(detect=False)
+        assert len(frames) == 1
+        assert scanner._detector.calls == 0
+        assert seen == []
+
+        scanner._grab(detect=True)
+        assert len(frames) == 2
+        assert scanner._detector.calls == 1
+        assert seen == [payload]
+    finally:
+        scanner.stop()
+
+
 # -- one presentation, one scan ---------------------------------------------
 def test_camera_emits_a_held_payload_once(fake_cv2, qt_app):
     """A QR sitting in front of the camera is decoded every frame.
@@ -468,6 +505,7 @@ def test_kiosk_lists_detected_cameras(context, qt_app, fake_cv2):
         assert QApplication.overrideCursor() is None
     finally:
         window.force_close()
+        window.deleteLater()
 
 
 def test_kiosk_opens_before_the_camera_search_finishes(context, qt_app, fake_cv2):
@@ -486,6 +524,7 @@ def test_kiosk_opens_before_the_camera_search_finishes(context, qt_app, fake_cv2
         assert _settle_cameras(qt_app, window) == ["Auto-detect", "Camera 1"]
     finally:
         window.force_close()
+        window.deleteLater()
 
 
 def test_wait_for_camera_list_waits_out_a_slow_probe(context, qt_app, monkeypatch):
@@ -511,6 +550,7 @@ def test_wait_for_camera_list_waits_out_a_slow_probe(context, qt_app, monkeypatc
         assert _settle_cameras(qt_app, window) == ["Auto-detect", "Camera 3"]
     finally:
         window.force_close()
+        window.deleteLater()
 
 
 def test_kiosk_says_so_when_there_is_no_camera(context, qt_app, fake_cv2):
@@ -522,6 +562,7 @@ def test_kiosk_says_so_when_there_is_no_camera(context, qt_app, fake_cv2):
         assert "No camera detected" in window._camera_hint.text()
     finally:
         window.force_close()
+        window.deleteLater()
 
 
 def test_a_failing_camera_search_does_not_break_the_kiosk(
@@ -542,6 +583,7 @@ def test_a_failing_camera_search_does_not_break_the_kiosk(
         assert window._state == "idle"
     finally:
         window.force_close()
+        window.deleteLater()
 
 
 def test_closing_the_kiosk_leaves_no_probe_running(context, qt_app, fake_cv2):
@@ -551,5 +593,6 @@ def test_closing_the_kiosk_leaves_no_probe_running(context, qt_app, fake_cv2):
     FakeCapture.LIVE = {0}
     window = KioskWindow(context)
     window.force_close()
+    window.deleteLater()
     qt_app.processEvents()
     assert window._camera_probe is None
