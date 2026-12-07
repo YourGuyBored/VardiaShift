@@ -87,6 +87,14 @@ jobs:
         with:
           path: artefacts
 
+      - name: Generate checksums
+        run: |
+          cd artefacts
+          find . -type f ! -name '*.sha256' -print0 |
+            while IFS= read -r -d '' file; do
+              sha256sum "$file" > "$file.sha256"
+            done
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:

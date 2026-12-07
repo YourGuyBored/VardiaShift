@@ -327,3 +327,13 @@ def test_install_launches_with_close_and_restart_flags(tmp_path, monkeypatch):
         "/CLOSEAPPLICATIONS",
         "/RESTARTAPPLICATIONS",
     ]
+
+
+def test_release_workflow_generates_checksum_assets():
+    workflow = (
+        Path(__file__).resolve().parents[1]
+        / ".github" / "workflows" / "release.yml"
+    ).read_text(encoding="utf-8")
+    assert "sha256sum" in workflow
+    assert "file.sha256" in workflow
+    assert "*.sha256" in workflow
