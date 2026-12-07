@@ -1,4 +1,4 @@
-"""Shift definitions and assignment (schema version 8)."""
+"""Shift definitions and assignment, including split shifts."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ def test_assignment_map_covers_every_employee(context, admin, shift):
     one = context.employees.create("EMP-001", "Juan Dela Cruz", admin_username="admin")
     two = context.employees.create("EMP-002", "Maria Santos", admin_username="admin")
     context.shifts.assign(one, shift.shift_id, "admin")
-    assert context.shifts.assignments_map() == {one.employee_id: shift.shift_id}
+    assert context.shifts.assignments_map() == {one.employee_id: [shift.shift_id]}
     assert two.employee_id not in context.shifts.assignments_map()
 
 
@@ -268,19 +268,49 @@ def test_shift_dialog_saves_changes(context, admin, qt_app, admin_session):
     assert "08:30" in log.new_value
 
 
-def test_employee_dialog_assigns_a_shift(context, admin, qt_app, admin_session, employee):
-    from PySide6.QtCore import QTime
+def _set_checked(dialog, shift_id: int, checked: bool = True) -> None:
+    from PySide6.QtCore import Qt
 
+    for index in range(dialog._shifts.count()):
+        item = dialog._shifts.item(index)
+        if item.data(Qt.ItemDataRole.UserRole) == shift_id:
+            item.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+            return
+    raise AssertionError(f"shift {shift_id} is not in the dialog")
+
+
+def test_employee_dialog_assigns_a_shift(context, admin, qt_app, admin_session, employee):
     from app.ui.employee_management import EmployeeDialog
 
     shift = context.shifts.create_shift("Night", "22:00", "06:00", "0,1", "admin")
     dialog = EmployeeDialog(context, employee)
-    dialog._shift.setCurrentIndex(dialog._shift.findData(shift.shift_id))
+    _set_checked(dialog, shift.shift_id)
     dialog._on_save()
 
-    assert context.shifts.assigned_shift_id(employee.employee_id) == shift.shift_id
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == [shift.shift_id]
     log = context.repositories.audit.list_recent(action="shift_assign")[0]
     assert f"Assigned {employee.employee_code}" in log.description
+
+
+def test_employee_dialog_assigns_a_split_shift(
+    context, admin, qt_app, admin_session, employee
+):
+    from app.ui.employee_management import EmployeeDialog
+
+    morning = context.shifts.create_shift("Morning", "08:00", "11:00", "0,1", "admin")
+    afternoon = context.shifts.create_shift("Afternoon", "13:00", "16:00", "0,1", "admin")
+    dialog = EmployeeDialog(context, employee)
+    _set_checked(dialog, morning.shift_id)
+    _set_checked(dialog, afternoon.shift_id)
+    dialog._on_save()
+
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == sorted(
+        [morning.shift_id, afternoon.shift_id]
+    )
+    log = context.repositories.audit.list_recent(action="shift_assign")[0]
+    assert "2 shifts" in log.description
 
 
 def test_employee_dialog_reassigns_and_returns_to_the_org_shift(
@@ -293,14 +323,17 @@ def test_employee_dialog_reassigns_and_returns_to_the_org_shift(
     context.shifts.assign(employee, first.shift_id, "admin")
 
     dialog = EmployeeDialog(context, employee)
-    dialog._shift.setCurrentIndex(dialog._shift.findData(second.shift_id))
+    _set_checked(dialog, second.shift_id)
     dialog._on_save()
-    assert context.shifts.assigned_shift_id(employee.employee_id) == second.shift_id
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == sorted(
+        [first.shift_id, second.shift_id]
+    )
 
     dialog = EmployeeDialog(context, employee)
-    dialog._shift.setCurrentIndex(dialog._shift.findData(None))
+    _set_checked(dialog, first.shift_id, False)
+    _set_checked(dialog, second.shift_id, False)
     dialog._on_save()
-    assert context.shifts.assigned_shift_id(employee.employee_id) is None
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == []
 
 
 def test_dashboard_table_has_a_schedule_column(context, admin, qt_app):
@@ -313,3 +346,26 @@ def test_dashboard_table_has_a_schedule_column(context, admin, qt_app):
     headers = [page._table.horizontalHeaderItem(c).text() for c in range(page._table.columnCount())]
     assert "Schedule" in headers
     assert page._table.rowCount() >= 1
+
+
+def test_assign_many_keeps_two_named_blocks(context, admin, employee):
+    morning = context.shifts.create_shift("Morning", "08:00", "11:00", "0,1", "admin")
+    afternoon = context.shifts.create_shift("Afternoon", "13:00", "16:00", "0,1", "admin")
+
+    context.shifts.assign_many(
+        employee, [afternoon.shift_id, morning.shift_id], "admin"
+    )
+
+    assert context.shifts.assigned_shift_ids(employee.employee_id) == sorted(
+        [morning.shift_id, afternoon.shift_id]
+    )
+    assert context.shifts.assignments_map()[employee.employee_id] == sorted(
+        [morning.shift_id, afternoon.shift_id]
+    )
+    assert [shift.name for shift in context.shifts.assigned_shifts(employee.employee_id)] == [
+        "Afternoon",
+        "Morning",
+    ]
+    log = context.repositories.audit.list_recent(action="shift_assign")[0]
+    assert "2 shifts" in log.description
+    assert log.new_value == "Afternoon, Morning"

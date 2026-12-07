@@ -19,6 +19,7 @@ from app.models.attendance import (
     ATTENDANCE_CLOSED,
     ATTENDANCE_MISSING,
     ATTENDANCE_OPEN,
+    AttendanceDay,
     AttendanceRecord,
 )
 from app.models.audit import AuditLog
@@ -44,6 +45,19 @@ def generate_token(length: int = 24) -> str:
 def token_fingerprint(token: str) -> str:
     """Non-reversible fingerprint stored for scan-event de-duplication."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def group_sessions_by_day(
+    sessions: Iterable[AttendanceRecord],
+) -> list[AttendanceDay]:
+    """Turn a flat list of sessions into one read-only row per employee/day."""
+    grouped: dict[tuple[int, str], list[AttendanceRecord]] = {}
+    for session in sessions:
+        grouped.setdefault((session.employee_id, session.work_date), []).append(session)
+    return [
+        AttendanceDay.from_sessions(rows)
+        for rows in grouped.values()
+    ]
 
 
 class AdminRepository:
@@ -432,10 +446,28 @@ class AttendanceRepository:
         row = self.db.query_one(f"{self.SELECT} WHERE a.attendance_id = ?", (attendance_id,))
         return AttendanceRecord.from_row(row) if row else None
 
-    def get_for_date(self, employee_id: int, work_date: str) -> AttendanceRecord | None:
-        row = self.db.query_one(
-            f"{self.SELECT} WHERE a.employee_id = ? AND a.work_date = ?",
+    def sessions_for_date(self, employee_id: int, work_date: str) -> list[AttendanceRecord]:
+        rows = self.db.query(
+            f"{self.SELECT} WHERE a.employee_id = ? AND a.work_date = ? "
+            "ORDER BY a.time_in, a.attendance_id",
             (employee_id, work_date),
+        )
+        return [AttendanceRecord.from_row(row) for row in rows]
+
+    def get_for_date(self, employee_id: int, work_date: str) -> AttendanceDay | None:
+        """The employee's whole day, aggregated from its sessions."""
+        sessions = self.sessions_for_date(employee_id, work_date)
+        return AttendanceDay.from_sessions(sessions) if sessions else None
+
+    def open_session_for(
+        self, employee_id: int, work_date: str | None = None
+    ) -> AttendanceRecord | None:
+        clause = " AND a.work_date = ?" if work_date else ""
+        params: tuple[Any, ...] = (employee_id,) + ((work_date,) if work_date else ())
+        row = self.db.query_one(
+            f"{self.SELECT} WHERE a.employee_id = ? AND a.time_out IS NULL{clause} "
+            "ORDER BY a.time_in DESC, a.attendance_id DESC LIMIT 1",
+            params,
         )
         return AttendanceRecord.from_row(row) if row else None
 
@@ -447,7 +479,7 @@ class AttendanceRepository:
     ) -> list[AttendanceRecord]:
         rows = self.db.query(
             f"{self.SELECT} WHERE a.employee_id = ? AND a.work_date BETWEEN ? AND ? "
-            "ORDER BY a.work_date DESC, a.time_in DESC",
+            "ORDER BY a.work_date DESC, a.time_in ASC, a.attendance_id",
             (employee_id, start_date, end_date),
         )
         return [AttendanceRecord.from_row(row) for row in rows]
@@ -459,7 +491,8 @@ class AttendanceRepository:
             clause = " AND a.employee_id = ?"
             params.append(employee_id)
         rows = self.db.query(
-            f"{self.SELECT} WHERE a.work_date = ?{clause} ORDER BY e.full_name COLLATE NOCASE",
+            f"{self.SELECT} WHERE a.work_date = ?{clause} "
+            "ORDER BY e.full_name COLLATE NOCASE, a.time_in, a.attendance_id",
             params,
         )
         return [AttendanceRecord.from_row(row) for row in rows]
@@ -477,10 +510,20 @@ class AttendanceRepository:
             params.append(employee_id)
         rows = self.db.query(
             f"{self.SELECT} WHERE a.work_date BETWEEN ? AND ?{clause} "
-            "ORDER BY a.work_date DESC, e.full_name COLLATE NOCASE",
+            "ORDER BY a.work_date DESC, e.full_name COLLATE NOCASE, a.time_in, a.attendance_id",
             params,
         )
         return [AttendanceRecord.from_row(row) for row in rows]
+
+    def days_for_range(
+        self,
+        start_date: str,
+        end_date: str,
+        employee_id: int | None = None,
+    ) -> list[AttendanceDay]:
+        return group_sessions_by_day(
+            self.list_for_range(start_date, end_date, employee_id)
+        )
 
     def open_sessions(self, on_date: str | None = None) -> list[AttendanceRecord]:
         clause = " AND a.work_date = ?" if on_date else ""
@@ -626,6 +669,7 @@ class AttendanceRepository:
             "COALESCE(SUM(duration_minutes), 0) AS minutes, "
             "COUNT(*) AS sessions, "
             "MIN(time_in) AS first_in, MAX(time_out) AS last_out, "
+            "MIN(CASE WHEN time_out IS NULL THEN time_in END) AS open_since, "
             "SUM(CASE WHEN time_out IS NULL THEN 1 ELSE 0 END) AS open_sessions "
             "FROM attendance WHERE work_date BETWEEN ? AND ? "
             "GROUP BY employee_id, work_date",
@@ -637,36 +681,53 @@ class AttendanceRepository:
             grouped.setdefault(int(row["employee_id"]), {})[str(row["work_date"])] = entry
         return grouped
 
-    def records_for_date(self, work_date: str) -> dict[int, AttendanceRecord]:
-        """One day's records keyed on ``employee_id``.
+    def records_for_date(self, work_date: str) -> dict[int, AttendanceDay]:
+        """One day's attendance keyed on ``employee_id``.
 
-        Empty when nobody clocked in, which is what makes it a usable stand-in
-        for looping :meth:`get_for_date` over the roster.
+        Each value is the employee's whole day, not one session, so a split
+        shift appears once with both sessions behind it.
         """
         rows = self.db.query(
-            f"{self.SELECT} WHERE a.work_date = ?", (work_date,)
+            f"{self.SELECT} WHERE a.work_date = ? "
+            "ORDER BY e.full_name COLLATE NOCASE, a.time_in, a.attendance_id",
+            (work_date,),
         )
+        grouped: dict[int, list[AttendanceRecord]] = {}
+        for row in rows:
+            record = AttendanceRecord.from_row(row)
+            grouped.setdefault(record.employee_id, []).append(record)
         return {
-            int(row["employee_id"]): AttendanceRecord.from_row(row) for row in rows
+            employee_id: AttendanceDay.from_sessions(sessions)
+            for employee_id, sessions in grouped.items()
         }
 
     def totals_for_date(self, work_date: str) -> dict[str, int]:
-        row = self.db.query_one(
-            "SELECT "
-            "COUNT(*) AS records, "
-            "SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS working, "
-            "SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed, "
-            "SUM(CASE WHEN status = 'missing' THEN 1 ELSE 0 END) AS missing, "
-            "COALESCE(SUM(duration_minutes), 0) AS minutes "
-            "FROM attendance WHERE work_date = ?",
+        rows = self.db.query(
+            "SELECT employee_id, status, duration_minutes FROM attendance "
+            "WHERE work_date = ?",
             (work_date,),
         )
+        employees: set[int] = set()
+        working: set[int] = set()
+        missing: set[int] = set()
+        minutes = 0
+        for row in rows:
+            employee_id = int(row["employee_id"])
+            employees.add(employee_id)
+            if row["status"] == ATTENDANCE_MISSING:
+                missing.add(employee_id)
+            elif row["status"] == ATTENDANCE_OPEN:
+                working.add(employee_id)
+            minutes += int(row["duration_minutes"] or 0)
+        closed = employees - working - missing
         return {
-            "records": int(row["records"] or 0),
-            "working": int(row["working"] or 0),
-            "closed": int(row["closed"] or 0),
-            "missing": int(row["missing"] or 0),
-            "minutes": int(row["minutes"] or 0),
+            "records": len(rows),
+            "sessions": len(rows),
+            "employees": len(employees),
+            "working": len(working),
+            "closed": len(closed),
+            "missing": len(missing),
+            "minutes": minutes,
         }
 
     def daily_totals(self, employee_id: int, start_date: str, end_date: str) -> dict[str, dict]:
@@ -675,6 +736,7 @@ class AttendanceRepository:
             "COALESCE(SUM(duration_minutes), 0) AS minutes, "
             "COUNT(*) AS sessions, "
             "MIN(time_in) AS first_in, MAX(time_out) AS last_out, "
+            "MIN(CASE WHEN time_out IS NULL THEN time_in END) AS open_since, "
             "SUM(CASE WHEN time_out IS NULL THEN 1 ELSE 0 END) AS open_sessions "
             "FROM attendance WHERE employee_id = ? AND work_date BETWEEN ? AND ? "
             "GROUP BY work_date",
@@ -685,7 +747,8 @@ class AttendanceRepository:
     def month_summary(self, start_date: str, end_date: str) -> list[dict]:
         rows = self.db.query(
             "SELECT a.employee_id, e.employee_code, e.full_name, e.department, e.weekly_goal_hours, "
-            "COUNT(*) AS days, "
+            "COUNT(DISTINCT a.work_date) AS days, "
+            "COUNT(*) AS sessions, "
             "COALESCE(SUM(a.duration_minutes), 0) AS minutes, "
             "SUM(CASE WHEN a.time_out IS NULL THEN 1 ELSE 0 END) AS open_sessions "
             "FROM attendance a JOIN employees e ON e.employee_id = a.employee_id "
@@ -787,36 +850,63 @@ class ShiftRepository:
             )
         )
 
-    def assignment_for(self, employee_id: int):
-        return self.db.query_one(
+    def assignments_for(self, employee_id: int):
+        return self.db.query(
             "SELECT s.* FROM employee_shifts a JOIN shifts s ON s.shift_id = a.shift_id "
-            "WHERE a.employee_id = ?",
+            "WHERE a.employee_id = ? ORDER BY s.name COLLATE NOCASE",
             (employee_id,),
         )
 
-    def assigned_shift_id(self, employee_id: int) -> int | None:
-        row = self.db.query_one(
-            "SELECT shift_id FROM employee_shifts WHERE employee_id = ?", (employee_id,)
+    def assignment_for(self, employee_id: int):
+        """The first assignment, kept for callers that still show one shift."""
+        rows = self.assignments_for(employee_id)
+        return rows[0] if rows else None
+
+    def assigned_shift_ids(self, employee_id: int) -> list[int]:
+        rows = self.db.query(
+            "SELECT shift_id FROM employee_shifts WHERE employee_id = ? "
+            "ORDER BY shift_id",
+            (employee_id,),
         )
-        return int(row["shift_id"]) if row else None
+        return [int(row["shift_id"]) for row in rows]
+
+    def assigned_shift_id(self, employee_id: int) -> int | None:
+        ids = self.assigned_shift_ids(employee_id)
+        return ids[0] if ids else None
 
     def set_assignment(self, employee_id: int, shift_id: int | None) -> None:
-        if shift_id is None:
-            self.db.execute(
+        """Replace every assignment with this one, or clear them all."""
+        self.set_assignments(employee_id, [] if shift_id is None else [shift_id])
+
+    def set_assignments(self, employee_id: int, shift_ids: Iterable[int]) -> None:
+        """Replace the employee's shift list atomically."""
+        wanted = sorted({int(shift_id) for shift_id in shift_ids})
+        now = utc_now()
+        with self.db.transaction() as connection:
+            connection.execute(
                 "DELETE FROM employee_shifts WHERE employee_id = ?", (employee_id,)
             )
-            return
-        self.db.execute(
-            "INSERT INTO employee_shifts (employee_id, shift_id, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(employee_id) DO UPDATE SET shift_id = excluded.shift_id, "
-            "updated_at = excluded.updated_at",
-            (employee_id, shift_id, utc_now()),
-        )
+            connection.executemany(
+                "INSERT INTO employee_shifts (employee_id, shift_id, updated_at) "
+                "VALUES (?, ?, ?)",
+                [(employee_id, shift_id, now) for shift_id in wanted],
+            )
 
-    def assignments_map(self) -> dict[int, int]:
-        """Every assignment at once: employee_id -> shift_id."""
-        rows = self.db.query("SELECT employee_id, shift_id FROM employee_shifts")
-        return {int(row["employee_id"]): int(row["shift_id"]) for row in rows}
+    def assignments_map(self) -> dict[int, list[int]]:
+        """Every assignment at once: employee_id -> shift_ids."""
+        rows = self.db.query(
+            "SELECT employee_id, shift_id FROM employee_shifts "
+            "ORDER BY employee_id, shift_id"
+        )
+        grouped: dict[int, list[int]] = {}
+        for row in rows:
+            grouped.setdefault(int(row["employee_id"]), []).append(int(row["shift_id"]))
+        return grouped
+
+    def count_assigned_employees(self) -> int:
+        return int(
+            self.db.scalar("SELECT COUNT(DISTINCT employee_id) FROM employee_shifts")
+        )
 
 
 SELECT_LEAVE = (

@@ -620,7 +620,8 @@ class AttendancePage(QWidget):
 
         totals = self.context.repositories.attendance.totals_for_date(work_date)
         self._today_summary.setText(
-            f"{len(records)} record(s)  •  {clock.format_duration(totals['minutes'])} recorded"
+            f"{len(records)} session(s)  •  {totals['employees']} employee(s)  •  "
+            f"{clock.format_duration(totals['minutes'])} recorded"
         )
 
         notes = self.context.attendance.schedule_notes(records)

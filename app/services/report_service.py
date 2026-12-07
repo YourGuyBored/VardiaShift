@@ -13,7 +13,7 @@ from app.models.attendance import (
     ATTENDANCE_CLOSED,
     ATTENDANCE_MISSING,
     ATTENDANCE_OPEN,
-    AttendanceRecord,
+    AttendanceDay,
     AttendanceStatus,
 )
 from app.models.audit import AuditLog
@@ -96,7 +96,9 @@ class ReportService:
         headers = ["Employee ID", "Full Name", "Department", "Time In", "Time Out", "Hours", "Status", "Source"]
         rows: list[list] = []
         totals_minutes = 0
-        working = closed = missing = 0
+        present: set[int] = set()
+        working: set[int] = set()
+        missing: set[int] = set()
 
         for record in records:
             minutes = record.duration_minutes or 0
@@ -105,12 +107,11 @@ class ReportService:
                     TimeUtils.parse(record.time_in) or now, now
                 )
             totals_minutes += minutes
+            present.add(record.employee_id)
             if record.status == ATTENDANCE_MISSING:
-                missing += 1
+                missing.add(record.employee_id)
             elif record.is_open:
-                working += 1
-            else:
-                closed += 1
+                working.add(record.employee_id)
             rows.append(
                 [
                     record.employee_code,
@@ -125,7 +126,6 @@ class ReportService:
             )
 
         if employee_id is None:
-            present = {record.employee_id for record in records}
             for employee in self.repos.employees.list_all(status="active"):
                 if employee.employee_id not in present:
                     rows.append(
@@ -141,12 +141,13 @@ class ReportService:
                         ]
                     )
 
+        closed = present - working - missing
         summary = [
             ("Date", clock.format_long_date(day)),
-            ("Employees present", str(len(records))),
-            ("Currently working", str(working)),
-            ("Timed out", str(closed)),
-            ("Missing time out", str(missing)),
+            ("Employees present", str(len(present))),
+            ("Currently working", str(len(working))),
+            ("Timed out", str(len(closed))),
+            ("Missing time out", str(len(missing))),
             ("Total hours", clock.format_duration(totals_minutes)),
         ]
         return ReportResult(
@@ -578,16 +579,19 @@ class ReportService:
         if employee_id is not None:
             employees = [e for e in employees if e.employee_id == employee_id]
 
-        # Resolve each employee's own shift once; everyone without an
+        # Resolve each employee's own shift list once; everyone without an
         # assignment keeps the organisation shift on every day.
         shifts_by_id = {
             int(row["shift_id"]): Shift.from_row(row)
             for row in self.repos.shifts.list_all()
         }
-        schedules: dict[int, Shift | None] = {
-            employee.employee_id: shifts_by_id.get(
-                self.repos.shifts.assigned_shift_id(employee.employee_id)
-            )
+        assignments = self.repos.shifts.assignments_map()
+        schedules: dict[int, list[Shift]] = {
+            employee.employee_id: [
+                shifts_by_id[shift_id]
+                for shift_id in assignments.get(employee.employee_id, [])
+                if shift_id in shifts_by_id
+            ]
             for employee in employees
         }
         organiser = self.attendance.organisation_shift()
@@ -595,9 +599,11 @@ class ReportService:
         start_key = start.strftime("%Y-%m-%d")
         end_key = end.strftime("%Y-%m-%d")
         days = clock.date_range(start, end)
-        records = self.repos.attendance.list_for_range(start_key, end_key, employee_id)
-        by_employee_day: dict[tuple[int, str], AttendanceRecord] = {
-            (record.employee_id, record.work_date): record for record in records
+        by_employee_day: dict[tuple[int, str], AttendanceDay] = {
+            (record.employee_id, record.work_date): record
+            for record in self.repos.attendance.days_for_range(
+                start_key, end_key, employee_id
+            )
         }
         # Approved leave over the same window: (employee_id, date) -> kind.
         leaves: dict[tuple[int, str], str] = {
@@ -689,11 +695,11 @@ class ReportService:
     def _missing_over(
         self,
         employees,
-        by_employee_day: dict[tuple[int, str], AttendanceRecord],
+        by_employee_day: dict[tuple[int, str], AttendanceDay],
         start: date,
         end: date,
         grace: int,
-        schedules: dict[int, Shift | None],
+        schedules: dict[int, list[Shift]],
         organiser: Shift,
         leaves: dict[tuple[int, str], str],
     ) -> int:
@@ -716,27 +722,31 @@ class ReportService:
         return total
 
     @staticmethod
-    def _day_schedule(own: Shift | None, organiser: Shift, day: date) -> Shift | None:
-        """The shift for one day: the employee's own when it covers the date,
-        otherwise the organisation shift - or None on a scheduled day off."""
-        if own is None:
-            return organiser
-        return own if own.covers(day) else None
+    def _day_schedule(own: list[Shift], organiser: Shift, day: date) -> list[Shift]:
+        """The shift blocks for one day.
+
+        An assigned employee gets only the assigned blocks that cover the
+        date, so a scheduled day off is an empty list. An employee without an
+        assignment follows the organisation shift every day.
+        """
+        if own:
+            return [shift for shift in own if shift.covers(day)]
+        return [organiser]
 
     def _tardiness_row(
         self,
         day: date,
-        record: AttendanceRecord | None,
-        shift: Shift | None,
+        record: AttendanceDay | None,
+        shifts: list[Shift],
         grace: int,
         leave_kind: str | None = None,
     ) -> list:
         """One day for one employee: the issue, and the hours it costs.
 
-        ``shift`` is the resolved schedule for the day; None means a
-        scheduled day off, which shows as its own line and costs nothing
-        to patch. ``leave_kind`` is approved leave, which stands the whole
-        schedule down: no late, absent or short flags, and nothing owed -
+        ``shifts`` is the resolved schedule for the day; an empty list means
+        a scheduled day off, which shows as its own line and costs nothing to
+        patch. ``leave_kind`` is approved leave, which stands the whole
+        schedule down: no late, absent or short flags, and nothing owed;
         whatever the person actually scanned is still shown as recorded.
         """
         clock = self.clock
@@ -744,27 +754,19 @@ class ReportService:
         time_out = TimeUtils.parse(record.time_out) if record and record.time_out else None
         if leave_kind is not None:
             issues: list[str] = [f"On leave ({leave_kind.title()})"]
-            if record is not None and time_in is not None and time_out is None:
+            if record is not None and record.is_open:
                 issues.append("Missing time-out")
             return [
                 clock.format_date(day),
                 clock.format_time(record.time_in) if time_in else "-",
                 clock.format_time(record.time_out) if time_out else "-",
-                (
-                    clock.format_duration(
-                        TimeUtils.elapsed_minutes(time_in, time_out)
-                        if time_out
-                        else TimeUtils.elapsed_minutes(time_in, self._now())
-                    )
-                    if time_in and record
-                    else "-"
-                ),
+                clock.format_duration(record.minutes_at(self._now())) if record else "-",
                 "-",
                 "-",
                 "-",
                 "; ".join(issues),
             ]
-        if shift is None:
+        if not shifts:
             return [
                 clock.format_date(day),
                 "-",
@@ -775,57 +777,53 @@ class ReportService:
                 "-",
                 "Day off",
             ]
-        expected_minutes = shift.duration_minutes()
-        issues = []
-        minutes = 0
-        late_minutes = 0
-
-        if time_in is not None:
-            minutes = (
-                TimeUtils.elapsed_minutes(time_in, time_out)
-                if time_out is not None
-                else TimeUtils.elapsed_minutes(time_in, self._now())
-            )
+        expected_minutes = sum(shift.duration_minutes() for shift in shifts)
 
         if record is None:
-            issues.append("Absent")
-        else:
-            if time_in is not None:
-                scheduled = _combine(day, shift.start_time)
-                # Coming in early is not lateness; only a start after the
-                # window plus grace counts, minutes then measured from the
-                # scheduled start.
-                if time_in > scheduled + timedelta(minutes=grace):
-                    late = TimeUtils.elapsed_minutes(scheduled, time_in) - grace
-                    if late > 0:
-                        late_minutes = late
-                        issues.append(f"Late {clock.format_duration(late)}")
-            if time_out is None:
-                issues.append("Missing time-out")
-            elif minutes < expected_minutes - grace:
-                issues.append(f"Short hours ({clock.format_duration(minutes)} of "
-                              f"{clock.format_duration(expected_minutes)})")
+            return [
+                clock.format_date(day),
+                "-",
+                "-",
+                "0h 00m",
+                clock.format_duration(expected_minutes),
+                "-",
+                clock.format_duration(expected_minutes),
+                "Absent",
+            ]
 
+        metrics = self.attendance.schedule_metrics(
+            record.employee_id,
+            day,
+            record=record,
+            shifts=shifts,
+            moment=self._now(),
+            on_leave=False,
+        )
+        minutes = record.minutes_at(self._now())
+        issues = []
+        if metrics.late_minutes:
+            issues.append(f"Late {clock.format_duration(metrics.late_minutes)}")
+        if record.is_open:
+            issues.append("Missing time-out")
+        if metrics.absent_blocks:
+            plural = "s" if metrics.absent_blocks != 1 else ""
+            issues.append(f"No show ({metrics.absent_blocks} block{plural})")
+        if metrics.missing_minutes:
+            issues.append(
+                f"Short hours ({clock.format_duration(minutes)} of "
+                f"{clock.format_duration(expected_minutes)})"
+            )
         if not issues:
             issues.append("On time")
 
-        # What the supervisor has to put right: the whole shift when absent,
-        # otherwise the shortfall against the expected hours.
-        if record is None:
-            missing = expected_minutes
-        else:
-            missing = max(0, expected_minutes - minutes)
-            if time_in is not None and time_out is not None and minutes >= expected_minutes:
-                missing = 0
-
         return [
             clock.format_date(day),
-            clock.format_time(record.time_in) if record and record.time_in else "-",
-            clock.format_time(record.time_out) if record and record.time_out else "-",
-            clock.format_duration(minutes) if record is not None else "0h 00m",
+            clock.format_time(record.time_in) if record.time_in else "-",
+            clock.format_time(record.time_out) if record.time_out else "-",
+            clock.format_duration(minutes),
             clock.format_duration(expected_minutes),
-            clock.format_duration(late_minutes) if late_minutes else "-",
-            clock.format_duration(missing) if missing else "-",
+            clock.format_duration(metrics.late_minutes) if metrics.late_minutes else "-",
+            clock.format_duration(metrics.missing_minutes) if metrics.missing_minutes else "-",
             "; ".join(issues),
         ]
 

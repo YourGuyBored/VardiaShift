@@ -3,6 +3,37 @@
 All notable changes to VardiaShift are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.7.0] - 2026-12-07
+
+### Added
+
+* **Split shifts**: an employee can hold more than one named shift, and a
+  work day can contain more than one clock-in block. The Employees dialog now
+  shows a checked list of shifts instead of a single choice. Attendance keeps
+  every session, so a morning block and an afternoon block get their own
+  time-in, time-out and hours. The dashboard shows the combined day, while
+  lateness, early-out and missing hours are judged against each scheduled
+  block. A single-shift employee keeps the old whole-day behaviour, and an
+  employee with no shift ticked still follows the organisation-wide shift.
+  Files: `app/database/migrations.py`, `app/database/repositories.py`,
+  `app/models/attendance.py`, `app/services/attendance_service.py`,
+  `app/services/report_service.py`, `app/services/shift_service.py`,
+  `app/ui/employee_management.py`, `app/ui/shifts_view.py`,
+  `app/ui/attendance_kiosk.py`, `app/phone/server.py`, `README.md`,
+  `tests/test_attendance.py`, `tests/test_shift_schedule.py`,
+  `tests/test_shifts.py`, `tests/test_database.py`, `tests/test_phone.py`,
+  `CHANGELOG.md`.
+
+### Changed
+
+* **Database schema 11**: the `employee_shifts` table now uses the pair
+  `(employee_id, shift_id)` as its primary key, and the `attendance` table no
+  longer has a unique constraint on `(employee_id, work_date)`. Existing rows
+  are copied into the new tables during the upgrade, so one assigned shift and
+  one attendance row per day become the first entry in the new lists. A
+  partial unique index still stops an employee from having two open sessions
+  at once.
+
 ## [1.6.1] - 2026-11-14
 
 ### Changed

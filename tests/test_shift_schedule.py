@@ -167,3 +167,79 @@ def test_tardiness_totals_a_mixed_crew_by_their_own_shifts(context, admin, froze
     issues = [row[report.headers.index("Issue")] for row in report.rows]
     assert issues == ["On time", "On time"]
     assert report.totals[6] == "0h 00m"
+
+
+# -- split shifts ------------------------------------------------------------
+def test_split_shift_judges_each_block(context, admin, frozen):
+    _org_times(context, grace=10)
+    emp = context.employees.create("EMP-001", "Juan Dela Cruz", admin_username="admin")
+    morning = context.shifts.create_shift(
+        "Morning", "09:00", "11:00", "0,1,2,3,4", "admin"
+    )
+    afternoon = context.shifts.create_shift(
+        "Afternoon", "13:00", "16:00", "0,1,2,3,4", "admin"
+    )
+    context.shifts.assign_many(emp, [morning.shift_id, afternoon.shift_id], "admin")
+
+    context.attendance.time_in(emp, frozen.at(9, 0))
+    context.attendance.time_out(emp, frozen.at(11, 0))
+    context.attendance.time_in(emp, frozen.at(13, 20))
+    context.attendance.time_out(emp, frozen.at(15, 0))
+
+    issues = context.attendance.schedule_issues(
+        emp.employee_id, frozen.reference.date(), moment=frozen.at(16, 0)
+    )
+    assert issues == ["Late 10m", "Early out 50m"]
+
+    summary = context.attendance.dashboard(moment=frozen.at(16, 0))
+    row = next(r for r in summary.rows if r.employee.employee_id == emp.employee_id)
+    assert row.schedule == "Late 10m, Early out 50m"
+
+
+def test_split_shift_tardiness_totals_missing_per_block(context, admin, frozen):
+    _org_times(context, grace=10)
+    emp = context.employees.create("EMP-001", "Juan Dela Cruz", admin_username="admin")
+    morning = context.shifts.create_shift(
+        "Morning", "09:00", "11:00", "0,1,2,3,4", "admin"
+    )
+    afternoon = context.shifts.create_shift(
+        "Afternoon", "13:00", "16:00", "0,1,2,3,4", "admin"
+    )
+    context.shifts.assign_many(emp, [morning.shift_id, afternoon.shift_id], "admin")
+
+    context.attendance.time_in(emp, frozen.at(9, 0))
+    context.attendance.time_out(emp, frozen.at(11, 0))
+    context.attendance.time_in(emp, frozen.at(13, 20))
+    context.attendance.time_out(emp, frozen.at(15, 0))
+
+    report = context.reports.tardiness_report(
+        frozen.reference.date(), frozen.reference.date(), emp.employee_id
+    )
+    row = report.rows[0]
+    assert row[report.headers.index("Expected")] == "5h 00m"
+    assert row[report.headers.index("Hours")] == "3h 40m"
+    assert row[report.headers.index("Late By")] == "0h 10m"
+    assert row[report.headers.index("Missing To Patch")] == "1h 20m"
+    issue = row[report.headers.index("Issue")]
+    assert "Late 0h 10m" in issue
+    assert "Short hours" in issue
+
+
+def test_missing_timeout_for_a_split_block_uses_that_block_end(
+    context, admin, frozen
+):
+    _org_times(context, grace=10)
+    emp = context.employees.create("EMP-001", "Juan Dela Cruz", admin_username="admin")
+    morning = context.shifts.create_shift(
+        "Morning", "09:00", "11:00", "0,1,2,3,4", "admin"
+    )
+    afternoon = context.shifts.create_shift(
+        "Afternoon", "13:00", "16:00", "0,1,2,3,4", "admin"
+    )
+    context.shifts.assign_many(emp, [morning.shift_id, afternoon.shift_id], "admin")
+    context.attendance.time_in(emp, frozen.at(9, 0))
+
+    assert context.attendance.refresh_missing_timeouts(frozen.at(11, 5)) == 0
+    assert context.attendance.refresh_missing_timeouts(frozen.at(11, 15)) == 1
+    session = context.repositories.attendance.open_session_for(emp.employee_id)
+    assert session.status == "missing"

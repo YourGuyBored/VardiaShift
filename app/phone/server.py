@@ -868,11 +868,17 @@ def _make_handler(context, state: _CheckinState):
                     "<p>Have a productive day!</p>"
                 )
             else:
+                day_note = ""
+                if result.day_minutes and result.day_minutes != result.session_minutes:
+                    day_note = (
+                        f"  •  Day total {html.escape(clock.format_duration(result.day_minutes))}"
+                    )
                 body = (
                     "<h1 class='ok'>TIME-OUT RECORDED</h1>"
                     f"<p>{html.escape(result.full_name)}</p>"
                     f"<p>{html.escape(clock.format_time(result.timestamp))}<br>"
-                    f"Worked {html.escape(clock.format_duration(result.session_minutes))}</p>"
+                    f"Worked {html.escape(clock.format_duration(result.session_minutes))}"
+                    f"{day_note}</p>"
                     f"<p class='meta'>This week "
                     f"{html.escape(clock.format_duration(result.weekly_minutes))} / "
                     f"{html.escape(clock.format_duration(result.weekly_goal_minutes))}</p>"

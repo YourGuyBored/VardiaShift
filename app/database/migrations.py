@@ -10,7 +10,7 @@ from __future__ import annotations
 from app.constants import APP_VERSION
 from app.database.database import Database, utc_now
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -64,11 +64,12 @@ CREATE TABLE IF NOT EXISTS shifts (
 );
 
 CREATE TABLE IF NOT EXISTS employee_shifts (
-    employee_id INTEGER PRIMARY KEY
+    employee_id INTEGER NOT NULL
                  REFERENCES employees (employee_id) ON DELETE CASCADE,
     shift_id    INTEGER NOT NULL
                 REFERENCES shifts (shift_id) ON DELETE CASCADE,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (employee_id, shift_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_employee_shifts_shift ON employee_shifts (shift_id);
@@ -103,12 +104,18 @@ CREATE TABLE IF NOT EXISTS attendance (
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     corrected_by     TEXT,
-    FOREIGN KEY (employee_id) REFERENCES employees (employee_id) ON DELETE RESTRICT,
-    UNIQUE (employee_id, work_date)
+    FOREIGN KEY (employee_id) REFERENCES employees (employee_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance (work_date);
 CREATE INDEX IF NOT EXISTS idx_attendance_status ON attendance (status);
+CREATE INDEX IF NOT EXISTS idx_attendance_employee_date
+    ON attendance (employee_id, work_date);
+
+-- One open session per employee, including one left open from an earlier
+-- day. Closed sessions are unlimited: that is what split shifts need.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_open_employee
+    ON attendance (employee_id) WHERE time_out IS NULL;
 
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
@@ -322,6 +329,71 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
             """ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'""",
         ],
     ),
+    (
+        11,
+        [
+            # Split shifts. An employee can hold more than one named shift,
+            # and the attendance table stores one row per clock-in session
+            # instead of one row per employee per day. Existing attendance
+            # rows are already valid sessions, so the rebuild only removes
+            # the daily UNIQUE constraint and copies every row unchanged.
+            """DROP TABLE IF EXISTS attendance_new""",
+            """CREATE TABLE attendance_new (
+                attendance_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+                employee_id      INTEGER NOT NULL,
+                work_date        TEXT NOT NULL,
+                time_in          TEXT,
+                time_out         TEXT,
+                duration_minutes INTEGER
+                                 CHECK (duration_minutes IS NULL OR duration_minutes >= 0),
+                status           TEXT NOT NULL DEFAULT 'open'
+                                 CHECK (status IN ('open', 'closed', 'missing')),
+                source           TEXT NOT NULL DEFAULT 'qr'
+                                 CHECK (source IN ('qr', 'manual', 'auto', 'correction', 'phone')),
+                is_corrected     INTEGER NOT NULL DEFAULT 0 CHECK (is_corrected IN (0, 1)),
+                note             TEXT NOT NULL DEFAULT '',
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                corrected_by     TEXT,
+                FOREIGN KEY (employee_id) REFERENCES employees (employee_id) ON DELETE RESTRICT
+            )""",
+            """INSERT INTO attendance_new (
+                attendance_id, employee_id, work_date, time_in, time_out,
+                duration_minutes, status, source, is_corrected, note,
+                created_at, updated_at, corrected_by
+            ) SELECT
+                attendance_id, employee_id, work_date, time_in, time_out,
+                duration_minutes, status, source, is_corrected, note,
+                created_at, updated_at, corrected_by
+            FROM attendance""",
+            """DROP TABLE attendance""",
+            """ALTER TABLE attendance_new RENAME TO attendance""",
+            """CREATE INDEX idx_attendance_date ON attendance (work_date)""",
+            """CREATE INDEX idx_attendance_status ON attendance (status)""",
+            """CREATE INDEX IF NOT EXISTS idx_attendance_employee_date
+               ON attendance (employee_id, work_date)""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_open_employee
+               ON attendance (employee_id) WHERE time_out IS NULL""",
+            # The old assignment table had employee_id as its primary key.
+            # Rebuild it with a composite key so one employee can hold several
+            # shifts, and copy every existing single assignment over.
+            """DROP TABLE IF EXISTS employee_shifts_new""",
+            """CREATE TABLE employee_shifts_new (
+                employee_id INTEGER NOT NULL
+                             REFERENCES employees (employee_id) ON DELETE CASCADE,
+                shift_id    INTEGER NOT NULL
+                            REFERENCES shifts (shift_id) ON DELETE CASCADE,
+                updated_at  TEXT NOT NULL,
+                PRIMARY KEY (employee_id, shift_id)
+            )""",
+            """INSERT OR IGNORE INTO employee_shifts_new (employee_id, shift_id, updated_at)
+               SELECT employee_id, shift_id, updated_at FROM employee_shifts""",
+            """DROP TABLE employee_shifts""",
+            """ALTER TABLE employee_shifts_new RENAME TO employee_shifts""",
+            """CREATE INDEX IF NOT EXISTS idx_employee_shifts_shift
+               ON employee_shifts (shift_id)""",
+        ],
+    ),
 ]
 
 LATEST_VERSION = max(version for version, _ in MIGRATIONS)
@@ -367,16 +439,20 @@ def migrate(db: Database) -> int:
     for target, statements in MIGRATIONS:
         if version >= target:
             continue
-        for statement in statements:
-            try:
-                db.execute(statement)
-            except Exception as exc:  # pragma: no cover - defensive
-                message = str(exc).lower()
-                # Adding an existing column is not an error: another install may
-                # have created it via BASE_SCHEMA.
-                if "duplicate column" in message or "already exists" in message:
-                    continue
-                raise
+        # Rebuilding a table drops the old one, so run a whole migration as
+        # one transaction. A failure leaves the previous schema in place
+        # rather than a half-copied database.
+        with db.transaction():
+            for statement in statements:
+                try:
+                    db.execute(statement)
+                except Exception as exc:  # pragma: no cover - defensive
+                    message = str(exc).lower()
+                    # Adding an existing column is not an error: another install
+                    # may have created it via BASE_SCHEMA.
+                    if "duplicate column" in message or "already exists" in message:
+                        continue
+                    raise
         version = target
         set_meta(db, "schema_version", str(version))
 
