@@ -33,6 +33,7 @@ GROUP_KIOSK = "Attendance Kiosk"
 GROUP_PHONE = "Phone Attendance"
 GROUP_SHEETS = "Google Sheets"
 GROUP_SECURITY = "Security"
+GROUP_UPDATES = "Updates"
 GROUP_ADVANCED = "Advanced"
 
 TYPE_TEXT = "text"
@@ -319,6 +320,12 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         maximum=3650,
         suffix="days",
     ),
+    # -- Updates --------------------------------------------------------------
+    SettingSpec(
+        "update_check_on_start", "Check for updates when VardiaShift starts",
+        TYPE_BOOL, True, GROUP_UPDATES,
+        "Checks GitHub once after sign-in. The app still works fully offline.",
+    ),
 )
 
 SPEC_BY_KEY: dict[str, SettingSpec] = {spec.key: spec for spec in SETTING_SPECS}
@@ -331,6 +338,7 @@ GROUPS: tuple[str, ...] = (
     GROUP_PHONE,
     GROUP_SHEETS,
     GROUP_SECURITY,
+    GROUP_UPDATES,
     GROUP_ADVANCED,
 )
 
@@ -480,6 +488,10 @@ class AppSettings:
     @property
     def auto_clock_mode(self) -> bool:
         return bool(self.get("auto_clock_mode"))
+
+    @property
+    def update_check_on_start(self) -> bool:
+        return bool(self.get("update_check_on_start"))
 
     @property
     def phone_enabled(self) -> bool:

@@ -281,3 +281,16 @@ def test_reported_size_mismatch_is_rejected(tmp_path):
 
     destination = tmp_path / "updates" / WINDOWS_INSTALLER
     assert not destination.exists()
+
+
+# -- paths and context ------------------------------------------------------
+def test_updates_directory_is_created(tmp_path):
+    paths = AppPaths(tmp_path).ensure()
+    assert paths.updates_dir == tmp_path / "updates"
+    assert paths.updates_dir.is_dir()
+
+
+def test_context_exposes_update_service(context):
+    from app.constants import APP_VERSION
+
+    assert context.updates.current_version == APP_VERSION

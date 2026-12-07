@@ -23,6 +23,7 @@ from app.services.qr_service import QRCodeManager
 from app.services.report_service import ReportService
 from app.services.settings_service import SettingsService
 from app.services.shift_service import ShiftService
+from app.services.update_service import UpdateService
 from app.utils.paths import AppPaths, app_paths
 from app.utils.time_utils import TimeUtils
 
@@ -53,6 +54,7 @@ class ApplicationContext:
         self.backups = BackupService(
             self.database, self.repositories, self.settings, self.paths
         )
+        self.updates = UpdateService(self.paths)
         self.qr = QRCodeManager(self.repositories, self.settings, self.paths)
         # Kiosk scan photos (opt-in): encoded by the UI, filed here.
         from app.services.photo_service import PhotoService

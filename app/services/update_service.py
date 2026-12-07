@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -13,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.constants import APP_VERSION
-from app.utils.paths import AppPaths
+from app.utils.paths import AppPaths, is_frozen
 
 log = logging.getLogger("vardiashift.updates")
 
@@ -84,6 +85,9 @@ class UpdateService:
         self.paths = paths
         self.current_version = current_version
         self._opener = opener or urlopen
+
+    def supports_install(self) -> bool:
+        return sys.platform.startswith("win") and is_frozen()
 
     def _open(self, url: str, *, accept: str, timeout: int = METADATA_TIMEOUT):
         request = Request(
