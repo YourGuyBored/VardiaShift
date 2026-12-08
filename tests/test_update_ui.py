@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from app.services.update_service import UpdateCancelled, UpdateError, UpdateInfo
 
 
@@ -101,26 +99,48 @@ def test_download_worker_reports_cancellation(qt_app):
     worker.deleteLater()
 
 
-def _info(version="1.9.0", page_url="https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.9.0"):
+def _info(version="1.9.0", page_url="https://github.com/YourGuyBored/VardiaShift/releases/tag/v1.9.0", installer=False):
+    assets = None
+    if installer:
+        from app.services.update_service import (
+            WINDOWS_CHECKSUM,
+            WINDOWS_INSTALLER,
+            ReleaseAsset,
+        )
+
+        assets = (
+            ReleaseAsset(
+                name=WINDOWS_INSTALLER,
+                url="https://github.com/example/setup.exe",
+                size=1234,
+            ),
+            ReleaseAsset(
+                name=WINDOWS_CHECKSUM,
+                url="https://github.com/example/setup.exe.sha256",
+                size=90,
+            ),
+        )
     return UpdateInfo(
         version=version, tag_name=f"v{version}", title=f"VardiaShift {version}",
         notes="Split shifts and a smoother camera.",
         page_url=page_url, published_at="2026-12-07T10:00:00Z",
-        installer=None, checksum=None,
+        installer=assets[0] if assets else None,
+        checksum=assets[1] if assets else None,
     )
 
 
 class FakeInstallService:
     current_version = "1.7.0"
 
-    def __init__(self, update):
+    def __init__(self, update, installable=False):
         self.update = update
+        self.installable = installable
 
     def latest_update(self):
         return self.update
 
     def supports_install(self):
-        return False
+        return self.installable
 
 
 def test_updates_tab_shows_installed_version_and_setting(context, qt_app):
@@ -145,6 +165,102 @@ def test_show_update_renders_notes_and_selects_tab(context, qt_app):
     assert page._tabs.currentIndex() == GROUPS.index(GROUP_UPDATES)
     assert "1.9.0" in page._update_status_label.text()
     assert "Split shifts" in page._update_notes.toPlainText()
+    page.deleteLater()
+
+
+def test_updates_tab_keeps_the_found_release_after_a_refresh(context, qt_app):
+    from app.ui.settings import SettingsPage
+
+    page = SettingsPage(context)
+    page.show_update(_info())
+    page.refresh()
+
+    assert "1.9.0" in page._update_status_label.text()
+    assert "Split shifts" in page._update_notes.toPlainText()
+    page.deleteLater()
+
+
+def test_updates_tab_shows_when_there_is_nothing_newer(context, qt_app):
+    from app.ui.settings import SettingsPage
+
+    page = SettingsPage(context)
+    page._on_check_found(None)
+
+    assert "up to date" in page._update_status_label.text()
+    page.deleteLater()
+
+
+def test_updates_tab_reports_an_unreachable_github(context, qt_app):
+    from app.ui.settings import SettingsPage
+
+    page = SettingsPage(context)
+    page._on_check_failed("Could not reach GitHub.")
+
+    assert page._update_status_label.text() == "Could not reach GitHub."
+    page.deleteLater()
+
+
+def test_installable_build_enables_the_install_action(context, qt_app):
+    from app.ui.settings import SettingsPage
+
+    context.updates = FakeInstallService(_info(installer=True), installable=True)
+    page = SettingsPage(context)
+    page.show_update(_info(installer=True))
+
+    assert page._update_install_button.isEnabled() is True
+    assert page._update_install_button.text() == "Download and install"
+    page.deleteLater()
+
+
+def test_non_installable_install_action_opens_the_release_page(
+    context, qt_app, monkeypatch
+):
+    from PySide6.QtGui import QDesktopServices
+
+    from app.ui.settings import SettingsPage
+
+    context.updates = FakeInstallService(_info())
+    opened = []
+    monkeypatch.setattr(
+        QDesktopServices, "openUrl", lambda url: opened.append(url.toString())
+    )
+    page = SettingsPage(context)
+    page.show_update(_info())
+
+    page.download_and_install()
+
+    assert opened == [_info().page_url]
+    page.deleteLater()
+
+
+def test_stopping_the_page_cancels_and_deletes_update_workers(
+    context, qt_app, monkeypatch
+):
+    from app.ui.settings import SettingsPage
+
+    class FakeWorker:
+        def __init__(self):
+            self.cancelled = False
+            self.deleted = False
+
+        def cancel(self):
+            self.cancelled = True
+
+        def isRunning(self):
+            return False
+
+        def deleteLater(self):
+            self.deleted = True
+
+    page = SettingsPage(context)
+    worker = FakeWorker()
+    page._download_worker = worker
+
+    page.stop_update_workers()
+
+    assert worker.cancelled is True
+    assert worker.deleted is True
+    assert page._download_worker is None
     page.deleteLater()
 
 
@@ -198,6 +314,25 @@ def test_startup_prompt_opens_the_updates_tab(
     assert window._current_key == "settings"
     page = window.pages["settings"]
     assert page._tabs.currentIndex() == GROUPS.index(GROUP_UPDATES)
+    window.close()
+    window.deleteLater()
+
+
+def test_startup_prompt_later_does_not_open_settings(
+    context, qt_app, session, monkeypatch
+):
+    from app.main import build_pages
+    from app.ui.main_window import MainWindow
+
+    window = MainWindow(context)
+    build_pages(window, context)
+    monkeypatch.setattr(window, "_prompt_for_update", lambda info: False)
+    opened = []
+    window.show_page = lambda key: opened.append(key)
+
+    window._on_startup_update_found(_info())
+
+    assert opened == []
     window.close()
     window.deleteLater()
 
@@ -270,3 +405,61 @@ def test_failed_backup_requires_an_explicit_choice(
     app._install_update(str(tmp_path / "setup.exe"))
 
     assert calls == []
+
+
+def test_failed_backup_can_be_overridden(
+    context, qt_app, session, monkeypatch, tmp_path
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.main import Application
+    from app.services.backup_service import BackupError
+
+    app = Application(context)
+    calls = []
+    monkeypatch.setattr(
+        context.backups, "create_backup",
+        lambda **kwargs: (_ for _ in ()).throw(BackupError("disk full")),
+    )
+    monkeypatch.setattr(
+        context.updates, "install",
+        lambda installer: calls.append(("install", str(installer))),
+    )
+    monkeypatch.setattr(app, "shutdown", lambda: calls.append(("shutdown", None)))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes),
+    )
+
+    app._install_update(str(tmp_path / "setup.exe"))
+
+    assert calls == [
+        ("install", str(tmp_path / "setup.exe")),
+        ("shutdown", None),
+    ]
+
+
+def test_application_shutdown_stops_update_workers(context, qt_app):
+    import time
+
+    from PySide6.QtCore import QThread
+
+    from app.main import Application
+
+    class SlowWorker(QThread):
+        finished_work = False
+
+        def run(self):
+            time.sleep(0.15)
+            self.finished_work = True
+
+    app = Application(context)
+    app.qt_app = qt_app
+    worker = SlowWorker(qt_app)
+    worker.start()
+
+    app._stop_update_workers()
+
+    assert worker.finished_work is True
+    worker.deleteLater()

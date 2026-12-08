@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 import subprocess
 import sys
@@ -17,8 +16,6 @@ from urllib.request import Request, urlopen
 from app.constants import APP_VERSION
 from app.utils.paths import AppPaths, is_frozen
 
-log = logging.getLogger("vardiashift.updates")
-
 UPDATE_REPOSITORY = "YourGuyBored/VardiaShift"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{UPDATE_REPOSITORY}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPOSITORY}/releases/latest"
@@ -29,6 +26,14 @@ METADATA_TIMEOUT = 15
 DOWNLOAD_TIMEOUT = 60
 CHUNK_SIZE = 64 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+
+# ``subprocess`` only exposes these on Windows, so the numeric values keep the
+# launch code importable on Linux while still detaching the installer on
+# Windows. Detaching lets the installer survive the app quitting.
+_DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+_CREATE_NEW_PROCESS_GROUP = getattr(
+    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+)
 
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
 
@@ -96,6 +101,9 @@ class UpdateService:
         if not installer.is_file():
             raise UpdateError("The downloaded installer is missing.")
         try:
+            creationflags = 0
+            if sys.platform.startswith("win"):
+                creationflags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
             subprocess.Popen(
                 [
                     str(installer),
@@ -103,6 +111,7 @@ class UpdateService:
                     "/RESTARTAPPLICATIONS",
                 ],
                 close_fds=True,
+                creationflags=creationflags,
             )
         except OSError as exc:
             raise UpdateError("The installer could not be opened.") from exc
@@ -186,6 +195,8 @@ class UpdateService:
                 accept="application/octet-stream",
                 timeout=DOWNLOAD_TIMEOUT,
             ) as response:
+                if not response.geturl().startswith("https://"):
+                    raise UpdateError("The checksum URL is not HTTPS.")
                 text = response.read(4096).decode("utf-8", "replace")
         except (URLError, TimeoutError, OSError) as exc:
             raise UpdateError(

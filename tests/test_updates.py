@@ -234,6 +234,18 @@ def test_download_verifies_checksum_and_renames_partial(tmp_path):
     assert seen[-1] == (len(body), len(body))
 
 
+def test_checksum_accepts_the_usual_hash_and_filename_form(tmp_path):
+    body = b"fake installer bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    service, update = _download_service(
+        tmp_path, body, checksum_text=f"{digest}  {WINDOWS_INSTALLER}\n"
+    )
+
+    path = service.download_installer(update)
+
+    assert path.read_bytes() == body
+
+
 def test_bad_checksum_removes_the_partial_file(tmp_path):
     body = b"fake installer bytes"
     service, update = _download_service(
@@ -327,6 +339,9 @@ def test_install_launches_with_close_and_restart_flags(tmp_path, monkeypatch):
         "/CLOSEAPPLICATIONS",
         "/RESTARTAPPLICATIONS",
     ]
+    flags = calls[0][1]["creationflags"]
+    assert flags & 0x00000008
+    assert flags & 0x00000200
 
 
 def test_release_workflow_generates_checksum_assets():
@@ -337,3 +352,66 @@ def test_release_workflow_generates_checksum_assets():
     assert "sha256sum" in workflow
     assert "file.sha256" in workflow
     assert "*.sha256" in workflow
+
+
+def test_checksum_redirect_to_http_is_rejected(tmp_path):
+    body = b"fake installer bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    payload = _release_payload()
+    payload["assets"][0]["size"] = len(body)
+    payload["assets"][1]["browser_download_url"] = "https://github.com/example/checksum"
+    metadata = FakeResponse(json.dumps(payload).encode("utf-8"), LATEST_RELEASE_URL)
+    checksum = FakeResponse(
+        digest.encode("utf-8"), "http://example.test/checksum"
+    )
+    binary = FakeResponse(body, "https://github.com/example/setup.exe")
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(),
+        current_version="1.7.0",
+        opener=_opener(metadata, checksum, binary),
+    )
+    update = service.latest_update()
+
+    with pytest.raises(UpdateError, match="HTTPS"):
+        service.download_installer(update)
+
+
+def test_download_redirect_to_http_is_rejected(tmp_path):
+    body = b"fake installer bytes"
+    digest = hashlib.sha256(body).hexdigest()
+    payload = _release_payload()
+    payload["assets"][0]["size"] = len(body)
+    payload["assets"][1]["browser_download_url"] = "https://github.com/example/checksum"
+    metadata = FakeResponse(json.dumps(payload).encode("utf-8"), LATEST_RELEASE_URL)
+    checksum = FakeResponse(
+        digest.encode("utf-8"), "https://github.com/example/checksum"
+    )
+    binary = FakeResponse(body, "http://example.test/setup.exe")
+    service = UpdateService(
+        AppPaths(tmp_path).ensure(),
+        current_version="1.7.0",
+        opener=_opener(metadata, checksum, binary),
+    )
+    update = service.latest_update()
+
+    with pytest.raises(UpdateError, match="HTTPS"):
+        service.download_installer(update)
+
+    destination = tmp_path / "updates" / WINDOWS_INSTALLER
+    assert not destination.exists()
+    assert not destination.with_suffix(destination.suffix + ".part").exists()
+
+
+def test_oversized_download_is_rejected(tmp_path, monkeypatch):
+    import app.services.update_service as update_module
+
+    body = b"more than four bytes"
+    service, update = _download_service(tmp_path, body)
+    monkeypatch.setattr(update_module, "MAX_DOWNLOAD_BYTES", 4)
+
+    with pytest.raises(UpdateError, match="too large"):
+        service.download_installer(update)
+
+    destination = tmp_path / "updates" / WINDOWS_INSTALLER
+    assert not destination.exists()
+    assert not destination.with_suffix(destination.suffix + ".part").exists()

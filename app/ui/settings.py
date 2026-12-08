@@ -51,11 +51,7 @@ from app.models.settings import (
     GROUPS,
 )
 from app.services.backup_service import BackupError
-from app.services.update_service import (
-    RELEASES_PAGE_URL,
-    UpdateError,
-    UpdateInfo,
-)
+from app.services.update_service import RELEASES_PAGE_URL, UpdateInfo
 from app.ui import theme
 from app.ui.update_worker import UpdateCheckWorker, UpdateDownloadWorker
 from app.ui.widgets import Card, GhostButton, PrimaryButton, Select, elide_headers
@@ -144,6 +140,8 @@ class SettingsPage(QWidget):
         self._editors: dict[str, QWidget] = {}
         self._available_update: UpdateInfo | None = None
         self._downloaded_installer: Path | None = None
+        self._update_checked = False
+        self._update_error: str | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
         self._download_worker: UpdateDownloadWorker | None = None
 
@@ -1089,33 +1087,20 @@ class SettingsPage(QWidget):
         self._update_notes = QPlainTextEdit()
         self._update_notes.setReadOnly(True)
         self._update_notes.setMinimumHeight(140)
-        self._update_notes.setPlainText("No release notes yet.")
         notes_card.add(self._update_notes, 1)
         layout.addWidget(notes_card, 1)
 
+        self._render_update_summary()
         self._render_update_state()
         return page
 
     def show_update(self, info) -> None:
         """Render a release found by the startup check or a manual check."""
         self._available_update = info
+        self._update_checked = True
+        self._update_error = None
         self._tabs.setCurrentIndex(GROUPS.index(GROUP_UPDATES))
-        if info is None:
-            self._update_status_label.setText("VardiaShift is up to date.")
-            self._update_latest_label.setText("Latest version: not checked.")
-            self._update_notes.setPlainText("No release notes yet.")
-        else:
-            self._update_status_label.setText(
-                f"Version {info.version} is available."
-            )
-            published = info.published_at[:10]
-            suffix = f" - published {published}" if published else ""
-            self._update_latest_label.setText(
-                f"Latest version: {info.version}{suffix}"
-            )
-            self._update_notes.setPlainText(
-                info.notes or "No release notes were provided."
-            )
+        self._render_update_summary()
         self._render_update_state()
 
     def check_for_updates(self) -> None:
@@ -1137,30 +1122,49 @@ class SettingsPage(QWidget):
 
     def _on_check_found(self, info) -> None:
         self._available_update = info
-        if info is None:
-            self._update_status_label.setText("VardiaShift is up to date.")
-            self._update_latest_label.setText(
-                "Latest version: none newer than this build."
-            )
-            self._update_notes.setPlainText("No release notes yet.")
-        else:
-            self._update_status_label.setText(
-                f"Version {info.version} is available."
-            )
-            published = info.published_at[:10]
-            suffix = f" - published {published}" if published else ""
-            self._update_latest_label.setText(
-                f"Latest version: {info.version}{suffix}"
-            )
-            self._update_notes.setPlainText(
-                info.notes or "No release notes were provided."
-            )
+        self._update_checked = True
+        self._update_error = None
+        self._render_update_summary()
         self._render_update_state()
 
     def _on_check_failed(self, message: str) -> None:
         self._available_update = None
-        self._update_status_label.setText(message)
+        self._update_checked = True
+        self._update_error = message
+        self._render_update_summary()
         self._render_update_state()
+
+    def _render_update_summary(self) -> None:
+        info = self._available_update
+        if self._downloaded_installer is not None:
+            self._update_status_label.setText("Downloaded. Ready to install.")
+        elif not self._update_checked:
+            self._update_status_label.setText("Not checked yet.")
+        elif self._update_error is not None:
+            self._update_status_label.setText(self._update_error)
+        elif info is None:
+            self._update_status_label.setText("VardiaShift is up to date.")
+        else:
+            self._update_status_label.setText(
+                f"Version {info.version} is available."
+            )
+
+        if info is None:
+            self._update_latest_label.setText(
+                "Latest version: not checked."
+                if not self._update_checked or self._update_error is not None
+                else "Latest version: none newer than this build."
+            )
+            self._update_notes.setPlainText("No release notes yet.")
+            return
+        published = info.published_at[:10]
+        suffix = f" - published {published}" if published else ""
+        self._update_latest_label.setText(
+            f"Latest version: {info.version}{suffix}"
+        )
+        self._update_notes.setPlainText(
+            info.notes or "No release notes were provided."
+        )
 
     def _on_check_finished(self) -> None:
         self._update_check_button.setEnabled(True)

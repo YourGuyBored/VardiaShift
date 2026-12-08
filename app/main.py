@@ -508,12 +508,34 @@ class Application:
         self._pending_notice = message
         self._show_login()
 
+    def _stop_update_workers(self) -> None:
+        """Let update threads finish before the Qt application is destroyed."""
+        if self.qt_app is None:
+            return
+        try:
+            from PySide6.QtCore import QThread
+
+            workers = self.qt_app.findChildren(QThread)
+        except Exception:
+            return
+        for worker in workers:
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                cancel()
+            try:
+                worker.wait(65_000)
+            except Exception:
+                logging.getLogger("vardiashift.updates").debug(
+                    "An update worker did not stop cleanly", exc_info=True
+                )
+
     def shutdown(self) -> None:
         # The one place that stops everything: the kiosk and the phone run
         # without an admin session, so only a real quit may end them.
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._stop_update_workers()
         try:
             self.close_kiosk()
         except Exception:
