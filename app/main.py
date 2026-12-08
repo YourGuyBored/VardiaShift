@@ -183,6 +183,8 @@ class Application:
         self._setup = None
         self._pending_notice = ""
         self._kiosk = None
+        self._startup_update_check_started = False
+        self._shutting_down = False
 
     # -- Qt ------------------------------------------------------------------
     def create_qt_app(self):
@@ -425,6 +427,7 @@ class Application:
             self.window.sidebar.open_kiosk.connect(self.open_kiosk)
             self._pages = build_pages(self.window, self.context)
             self.window.signed_out.connect(self._on_signed_out)
+            self.window.update_install_requested.connect(self._install_update)
             # Remembered size/position, re-clamped to this screen. Only
             # restore a maximized window when it was already up last time,
             # so a fresh install never opens maximized by surprise.
@@ -444,6 +447,44 @@ class Application:
         self.window.activateWindow()
         if welcome:
             self._show_welcome()
+        self._start_startup_update_check()
+
+    def _start_startup_update_check(self) -> None:
+        if self._startup_update_check_started:
+            return
+        self._startup_update_check_started = True
+        if self.window is not None:
+            self.window.start_startup_update_check()
+
+    def _install_update(self, path: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        from app.services.backup_service import BackupError
+        from app.services.update_service import UpdateError
+
+        try:
+            self.context.backups.create_backup(
+                admin_username=self.context.current_username,
+                label="pre-update",
+            )
+        except BackupError as exc:
+            answer = QMessageBox.question(
+                self.window,
+                "Backup failed",
+                f"{exc}\n\nContinue with the update anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            self.context.updates.install(Path(path))
+        except UpdateError as exc:
+            QMessageBox.warning(self.window, "Install update", str(exc))
+            return
+
+        self.shutdown()
 
     def _show_welcome(self) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -467,9 +508,34 @@ class Application:
         self._pending_notice = message
         self._show_login()
 
+    def _stop_update_workers(self) -> None:
+        """Let update threads finish before the Qt application is destroyed."""
+        if self.qt_app is None:
+            return
+        try:
+            from PySide6.QtCore import QThread
+
+            workers = self.qt_app.findChildren(QThread)
+        except Exception:
+            return
+        for worker in workers:
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                cancel()
+            try:
+                worker.wait(65_000)
+            except Exception:
+                logging.getLogger("vardiashift.updates").debug(
+                    "An update worker did not stop cleanly", exc_info=True
+                )
+
     def shutdown(self) -> None:
         # The one place that stops everything: the kiosk and the phone run
         # without an admin session, so only a real quit may end them.
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._stop_update_workers()
         try:
             self.close_kiosk()
         except Exception:

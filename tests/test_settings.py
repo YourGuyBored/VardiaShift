@@ -270,3 +270,13 @@ def test_named_zones_still_validate_when_database_present():
     assert tz_database_available() is True
     assert is_valid_timezone("Asia/Manila") is True
     assert is_valid_timezone("Mars/Olympus") is False
+
+
+def test_update_check_on_start_defaults_to_true(context):
+    assert context.settings.settings.update_check_on_start is True
+
+
+def test_update_check_on_start_persists(context, admin):
+    context.settings.set("update_check_on_start", False, "admin")
+    context.settings.refresh()
+    assert context.settings.settings.update_check_on_start is False

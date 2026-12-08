@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
 
 from app.constants import APP_NAME, APP_VERSION
 from app.ui import theme
+from app.ui.update_worker import UpdateCheckWorker
+from app.utils.paths import is_frozen
 from app.ui.window_sizing import (
     fit_to_screen,
     restore_window_geometry,
@@ -170,10 +174,12 @@ class MainWindow(QMainWindow):
     """Hosts every admin page and the kiosk."""
 
     signed_out = Signal(str)
+    update_install_requested = Signal(str)
 
     def __init__(self, context, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.context = context
+        self._update_check_worker: UpdateCheckWorker | None = None
         admin = context.authentication.current_admin
         self.setWindowTitle(context.display_title)
         # Clamped to the real screen: a minimum wider than the screen makes
@@ -324,10 +330,83 @@ class MainWindow(QMainWindow):
         self.close()
         self.signed_out.emit(message)
 
+    # -- updates -------------------------------------------------------------
+    def start_startup_update_check(self) -> None:
+        if not is_frozen():
+            return
+        if not self.context.settings.settings.update_check_on_start:
+            return
+        if self._update_check_worker is not None:
+            return
+        self._start_update_check()
+
+    def _start_update_check(self) -> None:
+        worker = UpdateCheckWorker(
+            self.context.updates, QApplication.instance()
+        )
+        self._update_check_worker = worker
+        worker.found.connect(self._on_startup_update_found)
+        worker.failed.connect(self._on_startup_update_failed)
+        worker.finished.connect(self._on_startup_update_finished)
+        worker.start()
+
+    def _on_startup_update_found(self, info) -> None:
+        if info is None:
+            return
+        if not self._prompt_for_update(info):
+            return
+        self.show_page("settings")
+        page = self.pages.get("settings")
+        if page is not None:
+            page.show_update(info)
+
+    def _prompt_for_update(self, info) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"VardiaShift {info.version} is available.")
+        box.setInformativeText(
+            "Open Settings > Updates to review and install it."
+        )
+        open_button = box.addButton(
+            "Open Updates", QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is open_button
+
+    def _on_startup_update_failed(self, message: str) -> None:
+        logging.getLogger("vardiashift.updates").info(
+            "Startup update check failed: %s", message
+        )
+
+    def _on_startup_update_finished(self) -> None:
+        worker, self._update_check_worker = self._update_check_worker, None
+        if worker is not None:
+            worker.deleteLater()
+
+    def request_update_install(self, path: str) -> None:
+        self.update_install_requested.emit(path)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         # The admin shell is disposable now: the kiosk and the phone service
         # are owned by the Application and survive this window closing. Real
         # shutdown stops them together in `Application.shutdown`.
+        settings = self._pages.get("settings")
+        if settings is not None:
+            stop = getattr(settings, "stop_update_workers", None)
+            if callable(stop):
+                stop()
+        worker = self._update_check_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(5000)
+            if worker.isRunning():
+                try:
+                    worker.disconnect(self)
+                except (TypeError, RuntimeError):
+                    pass
+                worker.finished.connect(worker.deleteLater)
+            self._update_check_worker = None
         save_window_geometry(self, "main")
         event.accept()
 

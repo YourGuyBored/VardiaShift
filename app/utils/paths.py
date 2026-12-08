@@ -66,6 +66,10 @@ class AppPaths:
         return self.root / "photos"
 
     @property
+    def updates_dir(self) -> Path:
+        return self.root / "updates"
+
+    @property
     def config_file(self) -> Path:
         return self.root / "config.json"
 
@@ -83,6 +87,7 @@ class AppPaths:
             self.exports_dir,
             self.logs_dir,
             self.photos_dir,
+            self.updates_dir,
         )
 
     def ensure(self) -> "AppPaths":
